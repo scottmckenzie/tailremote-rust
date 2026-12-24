@@ -102,7 +102,7 @@ pub struct StreamSettings {
 }
 #[derive(Clone, Default)]
 pub struct VideoStats {
-    pub backend: String, pub capture: String, pub frames_encoded: u64, pub frames_dropped: u64,
+    pub backend: String, pub hardware: bool, pub capture: String, pub frames_encoded: u64, pub frames_dropped: u64,
     pub width: u32, pub height: u32, pub target_bitrate: u32, pub fps: u32,
     pub encode_seconds: f64, pub error: String,
 }
@@ -202,6 +202,8 @@ pub fn should_encode(input_credits: u32, backlog: usize) -> bool;
 pub fn still_interval(resends_since_change: u32) -> Duration;
 pub enum Recovery { Restart(VideoCodec), Software, GiveUp }
 pub fn next_recovery(current: VideoCodec, failures: u32, fallback: Option<VideoCodec>) -> Recovery;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureChoice { Auto, Wgc, Dxgi }           // here so the host's option parser builds on Linux
 ```
 
 - [ ] **Step 1: Write the failing tests**, asserting:
@@ -219,7 +221,7 @@ pub fn next_recovery(current: VideoCodec, failures: u32, fallback: Option<VideoC
 
 ### Task 3: Message and JSON parsing
 
-**Files:** Modify `protocol/src/input.rs`. Create `protocol/src/api.rs`, `protocol/fuzz/` (`cargo-fuzz` target `input`)
+**Files:** Modify `protocol/src/input.rs`. Create `protocol/src/api.rs`, `protocol/fuzz/` (`cargo-fuzz` target `input`, its own workspace so stable builds skip it)
 
 **Interfaces — Produces:**
 
@@ -246,7 +248,7 @@ pub fn stats_json(v: &VideoStats, max_bitrate: u32) -> String;
   - `parse_stream_update`: the bitrate changes only when `updateBitrate` is true.
   - `choose_codec`: `codec` wins, then `preferredCodec`, then H.264. A codec the host lacks falls back to H.264, or to the host's first codec if it has no H.264.
   - `status_json` has `platform: "windows"`, `sameDevice: false`, `localSettings: false`, `screenRecording: true`, `accessibility: true`, `displayModes: false`, `virtualDisplays: false`, `codecs`, and `displays` with `id, name, width, height, pixelWidth, pixelHeight, refreshRate, primary, isVirtual: false, gpu, hdr: false`.
-  - `stats_json` has upstream's names: `encoderImplementation`, `powerEfficientEncoder`, `framesEncoded`, `frameWidth`, `frameHeight`, `targetBitrate`, `maxBitrate`, `captureFps`, `hdr`, `totalEncodeTime`, `error`.
+  - `stats_json` has upstream's names: `encoderImplementation`, `powerEfficientEncoder`, `framesEncoded`, `frameWidth`, `frameHeight`, `targetBitrate`, `maxBitrate`, `captureFps`, `hdr`, `totalEncodeTime`, `error`. `encoderImplementation` is `backend` and `powerEfficientEncoder` is `hardware`.
 - [ ] **Step 2:** Run `cargo test -p protocol`. Expected: compile failure.
 - [ ] **Step 3:** Implement with `serde` derives for the JSON.
 - [ ] **Step 4:** Run at the same time: `cargo test -p protocol`, and `cargo +nightly fuzz run input -- -max_total_time=45` in `protocol/`. Expected: both pass with no crash.
@@ -256,7 +258,7 @@ pub fn stats_json(v: &VideoStats, max_bitrate: u32) -> String;
 
 ### Task 4: HTTP server, token and client files
 
-**Files:** Create `net/build.rs`, `net/src/{assets,http,auth}.rs`, `net/fuzz/` (target `http`)
+**Files:** Create `net/build.rs`, `net/src/{assets,http,auth}.rs`, `net/fuzz/` (target `http`, its own workspace)
 
 **Interfaces — Produces:**
 
@@ -304,7 +306,8 @@ impl SessionHandle {
     pub fn id(&self) -> &str;  pub fn client_id(&self) -> &str;  pub fn alive(&self) -> bool;
     pub fn video_stats(&self) -> VideoStats;  pub fn delay(&self) -> DelayReport;
     pub fn update(&self, u: StreamUpdate);
-    pub fn close(self, tell_viewer: Option<&'static str>);   // sends the text, waits up to 40 ms
+    pub fn close(&self, tell_viewer: Option<&'static str>);  // sends the text, waits up to 40 ms
+    #[cfg(feature = "fake")] pub fn pause_sending(&self, pause: bool);  // sends return WouldBlock
 }
 #[derive(Clone, Copy, Default)]
 pub struct Percentiles { pub p50_ms: f64, pub p95_ms: f64, pub p99_ms: f64, pub max_ms: f64, pub count: u64 }
@@ -316,7 +319,8 @@ pub fn last_packet_timestamp(datagram: &[u8], video_pts: &[u8]) -> Option<u32>;
 pub fn encoder_bitrate(estimate_bps: u64, cap_bps: u32) -> u32;
 pub fn fatal_recv_error(kind: std::io::ErrorKind) -> bool;
 // feature "fake": plays a looping Annex B H.264 file split at access unit delimiters
-pub struct FakePlatform; // new(h264: &'static [u8], fps: u32); inputs() -> Vec<InputMessage>
+pub struct FakePlatform; // new(h264: &'static [u8], fps: u32); inputs() -> Vec<InputMessage>; releases() -> usize
+                         // one 640x360 display with id "FAKE1", H.264 only
 ```
 
 `encode` is captured to encoded, `send` is encoded to last packet sent, `total` is both.
@@ -341,7 +345,7 @@ ffmpeg -f lavfi -i testsrc2=size=640x360:rate=60:duration=2 -c:v libx264 -pix_fm
   - `clicks_reach_input`: messages `01` on `mouse` and `02`, `03` on `input` reach `FakePlatform::inputs()`. A malformed message changes nothing.
   - `replace_tells_viewer`: `close(Some("session-replaced"))` delivers that text, then `alive()` is false.
   - `viewer_vanishes`: drop the viewer's socket without closing. With `viewer_timeout` at 1 s, the session ends within 2 s, `release_all` is called, and a new session then streams.
-  - `backlog_counts_unsent_frames`: with sending paused through a test hook that returns `WouldBlock`, `backlog()` reaches 2. After resuming, every packet arrives and it returns to 0.
+  - `backlog_counts_unsent_frames`: with `pause_sending(true)`, `backlog()` reaches 2 and the fake source skips frames. After resuming, every packet arrives and it returns to 0.
 - [ ] **Step 4:** Run `cargo test -p net --features fake`. Expected: compile failure.
 - [ ] **Step 5: Implement.** `Rtc` settings:
 
@@ -370,7 +374,7 @@ Rtc::builder()
 
 **Interfaces:**
 - Consumes: Tasks 3, 4 and 5.
-- Produces: `pub fn router(p: Arc<dyn Platform>, auth: Auth) -> Router`, with `Router::handle(&self, &Request) -> Response` and `Router::current_delay(&self) -> Option<(VideoStats, DelayReport)>`.
+- Produces: `pub fn router(p: Arc<dyn Platform>, auth: Auth) -> Router`, with `Router::handle(&self, &Request) -> Response` and `Router::reports(&self) -> Vec<SessionReport>`: the running session, if any, and each session that ended since the last call. `pub struct SessionReport { pub id: String, pub alive: bool, pub elapsed: Duration, pub video: VideoStats, pub delay: DelayReport }`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -415,7 +419,7 @@ tailremote flash         (Windows, Task 10)
 - [ ] **Step 1: Write the failing tests** in `host/src/main.rs` for `parse_args(&[&str]) -> Result<Command, String>`: defaults, each option, an unknown option, a port of 0 or 70000. In `report.rs`, `summary(&VideoStats, &DelayReport, elapsed: Duration) -> String` gives one line with frames per second, dropped frames, p50/p95/p99 for `encode`, `send` and `total`, the estimate in Mbps, codec, encoder and capture method.
 - [ ] **Step 2: Write the browser check.** `tools/chrome-smoke.mjs` uses only Node 22: it starts headless Chrome with a temporary profile and `--remote-debugging-port=0`, opens the URL given as its argument, and uses the built-in `WebSocket` for the DevTools protocol. It passes when, within 20 s, `#screen` has `videoWidth` 640, `getVideoPlaybackQuality().totalVideoFrames` rises by 60 or more over 2 s, and no uncaught page exception was reported.
 - [ ] **Step 3:** Run `cargo test -p host`. Expected: compile failure.
-- [ ] **Step 4:** Implement. On Linux the host uses `FakePlatform`. At startup it prints one `http://<address>:7445/?token=…` line per local IPv4 address, listing WireGuard addresses too. It listens on `0.0.0.0`. While a session runs, `summary` goes to the console every 5 s and to `tailremote-report.txt` beside the program, with a final line covering the whole session.
+- [ ] **Step 4:** Implement. On Linux the host uses `FakePlatform`, through a `cfg(not(windows))` dependency so that the fake source never reaches the Windows build. On Windows, streaming, `selftest` and `flash` exit with "not built yet" until Tasks 8 to 10 add them. At startup it prints one `http://<address>:7445/?token=…` line per local IPv4 address, listing WireGuard addresses too. It listens on `0.0.0.0`. Addresses come from the `if-addrs` crate. While a session runs, `summary` goes to the console every 5 s and to `tailremote-report.txt` beside the program, with a final line covering the whole session. The 5 s lines show frames since the previous line; delays always cover the session so far.
 - [ ] **Step 5:** Run `cargo test -p host`. Then start the host and run `node tools/chrome-smoke.mjs <printed URL>` using this machine's LAN address, not `127.0.0.1`. Expected: `PASS`.
 - [ ] **Step 6:** Commit: `feat(host): command line, report file and Chrome check`
 
@@ -423,7 +427,7 @@ tailremote flash         (Windows, Task 10)
 
 ### Task 8: Windows capture, conversion and encoding, with a self-test
 
-**Files:** Create `win/src/{display,clock,convert,encode,selftest}.rs`, `win/src/nv12.hlsl`, `win/src/capture/{mod,wgc,dxgi}.rs`
+**Files:** Modify `host/src/main.rs` (run `selftest`), `win/src/policy.rs`. Create `win/src/{display,clock,convert,encode,selftest}.rs`, `win/src/nv12.hlsl`, `win/src/capture/{mod,wgc,dxgi}.rs`
 
 **Interfaces:**
 - Consumes: `policy.rs`, `protocol::media`.
@@ -468,9 +472,9 @@ This code runs only on the PC. On Linux the check is that it compiles without wa
 
 ### Task 9: Windows video pipeline and mouse
 
-**Files:** Create `win/src/{pipeline,mouse}.rs`; modify `win/src/lib.rs`, `host/src/main.rs`
+**Files:** Create `win/src/{pipeline,mouse}.rs`; modify `win/src/{lib,policy}.rs`, `host/src/main.rs`
 
-**Interfaces — Produces:** `pub struct WindowsPlatform` implementing `Platform`, with `WindowsPlatform::new(capture: CaptureChoice, codec: Option<VideoCodec>)` and `pub enum CaptureChoice { Auto, Wgc, Dxgi }`.
+**Interfaces — Produces:** `pub struct WindowsPlatform` implementing `Platform`, with `WindowsPlatform::new(capture: CaptureChoice, codec: Option<VideoCodec>)`, using `CaptureChoice` from `policy.rs`.
 
 - [ ] **Step 1: Write the failing test** in `policy.rs`: `to_virtual_desktop(x: u16, y: u16, display: Rect, desktop: Rect) -> (i32, i32)`, with `pub struct Rect { left, top, right, bottom: i32 }`. A single 2560×1440 display maps (0, 0) near 0 and (65535, 65535) near 65535. A second display at x = -1920 maps its left edge to 0. The result stays within 0 to 65535. Formula: `pixel = lo + norm × (size - 1)`, then `round((pixel - virtual_lo + 0.5) × 65536 / virtual_size)`.
 - [ ] **Step 2: `pipeline.rs`.** One thread, above-normal priority, with `timeBeginPeriod(1)` held while streaming:
@@ -488,7 +492,7 @@ This code runs only on the PC. On Linux the check is that it compiles without wa
 
 ### Task 10: Measuring tools, size check and CI
 
-**Files:** Create `win/src/flash.rs`, `tools/click-latency.js`, `tools/size.sh`, `docs/stage-1-test.md`, `.github/workflows/ci.yml`
+**Files:** Modify `host/src/main.rs` (run `flash`). Create `tests/*.test.mjs`, `win/src/flash.rs`, `tools/click-latency.js`, `tools/size.sh`, `docs/stage-1-test.md`, `.github/workflows/ci.yml`
 
 - [ ] **Step 1: `flash.rs`.** `tailremote flash` opens a borderless full-screen window that switches between black and white on each left-button press and repaints immediately. Esc closes it.
 - [ ] **Step 2: `tools/click-latency.js`,** pasted into the browser console on either host's viewer page. It uses only what both pages share: `#stage` and `#screen`. It sends 100 synthetic clicks to the middle of `#stage` (`mousedown` on it, `mouseup` on `window` 30 ms later), 300 to 500 ms apart at random. `requestVideoFrameCallback` plus a small canvas copy of the centre detect the change. Each delay is the frame's `presentationTime` minus the click time. It prints count, missed, p50, p95 and the raw values as JSON, and takes about 45 s. It refuses to start if the centre is neither black nor white.
