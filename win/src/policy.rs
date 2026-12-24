@@ -171,8 +171,9 @@ mod tests {
         let t0 = Instant::now();
         let at = |ns: u64| t0 + Duration::from_nanos(ns);
 
-        // 120 Hz display with a repeating jitter pattern of +-0.5 ms.
-        let jitter: [i64; 6] = [0, 500_000, -500_000, 300_000, -300_000, 450_000];
+        // 120 Hz display with a repeating jitter pattern of +-0.5 ms. The first frame is late and the
+        // second early, so it is 1 ms ahead of its due time, which interval / 10 would reject.
+        let jitter: [i64; 6] = [500_000, -500_000, 300_000, -300_000, 450_000, -450_000];
         let mut l = FrameLimiter::new(120);
         for i in 0..1200u64 {
             let t = (i as i64 * 8_333_333 + 1_000_000 + jitter[i as usize % 6]) as u64;
