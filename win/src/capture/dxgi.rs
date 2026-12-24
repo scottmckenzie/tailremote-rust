@@ -8,7 +8,7 @@ use crate::clock;
 use crate::convert::{create_texture, describe, texture_desc};
 use crate::display::Display;
 use crate::sys::{device_lost, failed, finish_within};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
@@ -29,6 +29,15 @@ pub struct Dxgi {
     copy: ID3D11Texture2D,
     width: u32,
     height: u32,
+    /// None until the first frame has come.
+    first: Option<First>,
+}
+
+/// What Windows said about the first frame after `DuplicateOutput`, for the self-test.
+#[derive(Clone, Copy)]
+pub(crate) struct First {
+    pub present_time_zero: bool,
+    pub accumulated_frames: u32,
 }
 
 impl Dxgi {
@@ -66,7 +75,12 @@ impl Dxgi {
             copy,
             width: mode.Width,
             height: mode.Height,
+            first: None,
         })
+    }
+
+    pub(crate) fn first(&self) -> Option<First> {
+        self.first
     }
 
     /// Copies the desktop. False when its size is no longer the one we opened with.
@@ -109,9 +123,16 @@ impl Capture for Dxgi {
             }
             Err(e) => return Err(failed("AcquireNextFrame", &e)),
         }
-        // Zero means that only the mouse pointer changed.
         let time = info.LastPresentTime;
-        let copied = if time == 0 {
+        // Zero means that only the mouse pointer changed. The first frame counts all the same:
+        // on a desktop that stands still no other would follow. Upstream does not look at the
+        // time at all and takes every frame.
+        let pointer_only = time == 0 && self.first.is_some();
+        self.first.get_or_insert(First {
+            present_time_zero: time == 0,
+            accumulated_frames: info.AccumulatedFrames,
+        });
+        let copied = if pointer_only {
             Ok(true)
         } else {
             self.copy(desktop)
@@ -122,10 +143,14 @@ impl Capture for Dxgi {
         match copied {
             Err(e) => Err(e),
             Ok(false) => Ok(Captured::Recreate),
-            Ok(true) if time == 0 => Ok(Captured::Nothing),
+            Ok(true) if pointer_only => Ok(Captured::Nothing),
             Ok(true) => Ok(Captured::Frame {
                 texture: self.copy.clone(),
-                captured_at: clock::from_qpc(time),
+                captured_at: if time == 0 {
+                    Instant::now()
+                } else {
+                    clock::from_qpc(time)
+                },
             }),
         }
     }

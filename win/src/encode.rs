@@ -10,7 +10,7 @@
 //
 // All of them are in the multithreaded COM apartment, see sys.rs.
 
-use crate::convert::{describe, even, staging_texture};
+use crate::convert::{create_texture, describe, even, staging_texture, texture_desc};
 use crate::display::multithread;
 use crate::policy::{SampleClock, parameter_sets};
 use crate::sys::{failed, finish_within, join_mta, wide};
@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VARIANT, VT_I4, VT_UI4};
 use windows::core::{GUID, Interface, PWSTR};
 
 /// How long to wait for the driver to return from a call another thread made.
@@ -42,6 +42,9 @@ const STOP_LIMIT: Duration = Duration::from_secs(2);
 const GIVE_UP_LIMIT: Duration = Duration::from_secs(30);
 /// Input textures: made at the start, and at most.
 const TEXTURES: (u32, u32) = (4, 16);
+/// What the input textures are for. Upstream makes its own encoder textures with this flag and no
+/// other (`createPoolTexture` in EncoderFrame.cpp).
+const INPUT_BIND: u32 = D3D11_BIND_SHADER_RESOURCE.0 as u32;
 /// Parameter sets stand in front of a keyframe, so only its beginning is searched for them.
 const HEAD: usize = 4096;
 /// Microsoft's H.264 encoder, which is part of Windows.
@@ -56,6 +59,25 @@ pub struct EncoderConfig {
     pub height: u32,
     pub fps: u32,
     pub bitrate: u32,
+}
+
+/// What only the self-test changes, to learn more from one run. The default is what the program
+/// uses.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Trial {
+    /// A new input texture for every frame instead of the allocator's. Slow, but nothing can go
+    /// wrong with using a texture again.
+    pub fresh_textures: bool,
+    /// Half a second of buffer in bytes, the unit Microsoft documents, instead of in bits.
+    pub buffer_in_bytes: bool,
+}
+
+impl Trial {
+    /// The number the encoder is given as its buffer size: half a second either way.
+    pub fn buffer_size(self, bitrate: u32) -> u32 {
+        let size = bitrate / if self.buffer_in_bytes { 16 } else { 2 };
+        size.max(1)
+    }
 }
 
 pub struct Encoder {
@@ -78,6 +100,14 @@ impl Encoder {
         config: EncoderConfig,
         on_frame: Box<dyn Fn(EncodedFrame) + Send>,
     ) -> Result<Self, String> {
+        Self::open_trial(config, Trial::default(), on_frame)
+    }
+
+    pub(crate) fn open_trial(
+        config: EncoderConfig,
+        trial: Trial,
+        on_frame: Box<dyn Fn(EncodedFrame) + Send>,
+    ) -> Result<Self, String> {
         let (width, height) = (config.width, config.height);
         if !even(width, height) {
             return Err(format!("video needs an even size, not {width}x{height}"));
@@ -95,7 +125,7 @@ impl Encoder {
             find_hardware(&config.device, config.codec)?
         };
         let mut transform = Transform::new(mft)?;
-        let output = match transform.prepare(&config) {
+        let output = match transform.prepare(&config, trial) {
             Ok(output) => output,
             Err(e) => {
                 let mut error = format!("{name}: {e}");
@@ -243,19 +273,50 @@ impl Encoder {
         self.shared().transform.refused()
     }
 
-    /// Copies the picture into one of the allocator's textures.
+    /// The buffer size the driver says it uses, for the self-test.
+    pub(crate) fn buffer_size(&self) -> Result<u32, String> {
+        let _turn = self.shared().working_turn()?;
+        let settings = self.shared().transform.settings.as_ref();
+        let settings = settings.ok_or("the encoder has no settings")?;
+        // SAFETY: the pointer is to a constant; the result owns what it holds.
+        let value = unsafe { settings.GetValue(&CODECAPI_AVEncCommonBufferSize) }
+            .map_err(|e| failed("GetValue", &e))?;
+        if !matches!(value.vt(), VT_UI4 | VT_I4) {
+            return Err(format!("GetValue gave type {}", value.vt().0));
+        }
+        // SAFETY: both types are 32 bits in the same place of the union.
+        Ok(unsafe { value.Anonymous.Anonymous.Anonymous.ulVal })
+    }
+
+    /// A sample with a texture of its own that nothing uses again.
+    fn fresh_sample(&self) -> Result<IMFSample, String> {
+        // SAFETY: a plain call on a live interface; the result owns its reference.
+        let device = unsafe { self.context.GetDevice() }.map_err(|e| failed("GetDevice", &e))?;
+        let desc = texture_desc(self.width, self.height, DXGI_FORMAT_NV12, INPUT_BIND);
+        let texture = create_texture(&device, &desc)?;
+        // SAFETY: the id is that of the texture's type, and it has only subresource 0. The buffer
+        // takes its own reference.
+        let buffer =
+            unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &texture, 0, false) }
+                .map_err(|e| failed("MFCreateDXGISurfaceBuffer", &e))?;
+        // SAFETY: a plain call; the result owns its reference.
+        let sample = unsafe { MFCreateSample() }.map_err(|e| failed("MFCreateSample", &e))?;
+        // SAFETY: a plain call on live interfaces; the sample takes its own reference.
+        unsafe { sample.AddBuffer(&buffer) }.map_err(|e| failed("AddBuffer", &e))?;
+        Ok(sample)
+    }
+
+    /// Copies the picture into a texture for the encoder.
     fn copy_to_texture(&self, nv12: &ID3D11Texture2D) -> Result<IMFSample, String> {
-        let allocator = self
-            .shared()
-            .transform
-            .allocator
-            .as_ref()
-            .ok_or("the encoder has no textures")?;
-        // SAFETY: a plain call on an initialised allocator. It fails when all textures are in
-        // use instead of waiting for one.
-        let sample =
-            unsafe { allocator.AllocateSample() }.map_err(|e| failed("AllocateSample", &e))?;
-        // SAFETY: a plain call on a live interface; the allocator puts one buffer in a sample.
+        let sample = match &self.shared().transform.allocator {
+            Some(allocator) => {
+                // SAFETY: a plain call on an initialised allocator. It fails when all textures
+                // are in use instead of waiting for one.
+                unsafe { allocator.AllocateSample() }.map_err(|e| failed("AllocateSample", &e))?
+            }
+            None => self.fresh_sample()?,
+        };
+        // SAFETY: a plain call on a live interface; both kinds of sample have one buffer.
         let buffer =
             unsafe { sample.GetBufferByIndex(0) }.map_err(|e| failed("GetBufferByIndex", &e))?;
         let dxgi: IMFDXGIBuffer = buffer.cast().map_err(|e| failed("IMFDXGIBuffer", &e))?;
@@ -274,8 +335,9 @@ impl Encoder {
         let index =
             unsafe { dxgi.GetSubresourceIndex() }.map_err(|e| failed("GetSubresourceIndex", &e))?;
         // SAFETY: both textures belong to this context's device: the allocator got it through
-        // the device manager. In Direct3D 11 one NV12 subresource holds both planes, and no box
-        // means the whole picture, which has the size checked in `submit`.
+        // the device manager, and a fresh texture is made on it. In Direct3D 11 one NV12
+        // subresource holds both planes, and no box means the whole picture, which has the size
+        // checked in `submit`.
         unsafe {
             self.context
                 .CopySubresourceRegion(&texture, index, 0, 0, 0, nv12, 0, None);
@@ -771,8 +833,9 @@ struct Transform {
     events: Option<IMFMediaEventGenerator>,
     shutdown: Option<IMFShutdown>,
     settings: Option<ICodecAPI>,
-    /// Only for hardware encoders, together with `allocator`.
+    /// Only for hardware encoders.
     manager: Option<IMFDXGIDeviceManager>,
+    /// Only for hardware encoders. None in a trial with fresh textures.
     allocator: Option<IMFVideoSampleAllocatorEx>,
     input_id: u32,
     output_id: u32,
@@ -838,7 +901,7 @@ impl Transform {
     }
 
     /// Everything between finding the encoder and its first event.
-    fn prepare(&mut self, config: &EncoderConfig) -> Result<Output, String> {
+    fn prepare(&mut self, config: &EncoderConfig, trial: Trial) -> Result<Output, String> {
         if !config.software {
             self.attach_device(&config.device)?;
         }
@@ -853,7 +916,7 @@ impl Transform {
         self.set(
             "buffer size",
             &CODECAPI_AVEncCommonBufferSize,
-            (bitrate / 2).max(1),
+            trial.buffer_size(bitrate),
         );
         self.set_bitrate(bitrate);
         self.set("low latency", &CODECAPI_AVLowLatencyMode, true);
@@ -865,7 +928,7 @@ impl Transform {
         );
         self.set("speed", &CODECAPI_AVEncCommonQualityVsSpeed, 50u32);
 
-        self.set_types(config, fps, bitrate)?;
+        self.set_types(config, trial, fps, bitrate)?;
 
         // Setting the types makes some encoders forget these.
         self.set("rate control", &CODECAPI_AVEncCommonRateControlMode, cbr);
@@ -898,7 +961,13 @@ impl Transform {
     }
 
     /// The output type has to come first: it decides which input types are allowed.
-    fn set_types(&mut self, config: &EncoderConfig, fps: u32, bitrate: u32) -> Result<(), String> {
+    fn set_types(
+        &mut self,
+        config: &EncoderConfig,
+        trial: Trial,
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<(), String> {
         let (subtype, profiles) = match config.codec {
             VideoCodec::H264 => (
                 MFVideoFormat_H264,
@@ -943,7 +1012,7 @@ impl Transform {
         // SAFETY: a plain call on live interfaces.
         unsafe { self.mft.SetInputType(self.input_id, &input, 0) }
             .map_err(|e| failed("SetInputType", &e))?;
-        if let Some(manager) = &self.manager {
+        if let Some(manager) = self.manager.as_ref().filter(|_| !trial.fresh_textures) {
             self.allocator = Some(allocator(manager, &input)?);
         }
         Ok(())
@@ -1062,7 +1131,7 @@ fn allocator(
     let values = [
         (&MF_SA_BUFFERS_PER_SAMPLE, 1),
         (&MF_SA_D3D11_USAGE, D3D11_USAGE_DEFAULT.0 as u32),
-        (&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_SHADER_RESOURCE.0 as u32),
+        (&MF_SA_D3D11_BINDFLAGS, INPUT_BIND),
     ];
     for (key, value) in values {
         // SAFETY: a plain call on a live interface.

@@ -13,7 +13,8 @@ pub enum Captured {
         /// dropped, whichever comes first; after that Windows draws a newer picture into it.
         /// Commands that read it, such as `Converter::convert`, must be queued before then.
         texture: ID3D11Texture2D,
-        /// When Windows finished putting the picture together.
+        /// When Windows finished putting the picture together, or when it was taken in the one
+        /// case where Windows gives no time: duplication's first frame.
         captured_at: Instant,
     },
     /// Nothing new. Can come before the wait is over, for example when only the mouse moved.

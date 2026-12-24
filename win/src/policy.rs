@@ -287,6 +287,36 @@ pub fn check_outputs(submitted: usize, keys: &[usize], outputs: &[Output]) -> Re
     Ok(())
 }
 
+/// How one hardware encoder did in the self-test.
+#[derive(Clone, Debug)]
+pub struct Encoding {
+    pub name: String,
+    /// It passed the way the program uses it.
+    pub allocator: bool,
+    /// It passed with a new texture for every frame. Only tried when the other way failed.
+    pub fresh: bool,
+}
+
+/// The self-test's result and its last line.
+pub fn closing_line(captured: bool, encoders: &[Encoding]) -> (bool, String) {
+    let encoded = encoders.iter().any(|e| e.allocator || e.fresh);
+    let passed = captured && encoded;
+    let some = |any: bool| if any { "at least one" } else { "no" };
+    let mut line = format!(
+        "{}: {} capture method and {} hardware encoder work",
+        if passed { "PASS" } else { "FAIL" },
+        some(captured),
+        some(encoded),
+    );
+    for e in encoders.iter().filter(|e| e.fresh && !e.allocator) {
+        line += &format!(
+            "; the allocator failed for {}, which only works with fresh textures",
+            e.name
+        );
+    }
+    (passed, line)
+}
+
 /// The colours of the self-test pattern as RGB: primaries for the matrix, greys and mixed
 /// colours because only those show a wrong gamma step.
 pub const BARS: [[u8; 3]; 12] = [
@@ -600,6 +630,45 @@ mod tests {
             key,
             parameter_sets: key,
         }
+    }
+
+    #[test]
+    fn closing_line_counts_fresh_textures_and_blames_the_allocator() {
+        let encoder = |name: &str, allocator, fresh| Encoding {
+            name: name.into(),
+            allocator,
+            fresh,
+        };
+        let good = encoder("H264 on DISPLAY1", true, false);
+        let fresh_only = encoder("H265 on DISPLAY1", false, true);
+        let bad = encoder("H265 on DISPLAY2", false, false);
+
+        let (passed, line) = closing_line(true, std::slice::from_ref(&good));
+        assert!(passed);
+        assert_eq!(
+            line,
+            "PASS: at least one capture method and at least one hardware encoder work"
+        );
+        let (passed, line) = closing_line(true, &[fresh_only, good.clone(), bad.clone()]);
+        assert!(passed);
+        assert_eq!(
+            line,
+            "PASS: at least one capture method and at least one hardware encoder work; \
+             the allocator failed for H265 on DISPLAY1, which only works with fresh textures"
+        );
+        let (passed, line) = closing_line(true, &[bad]);
+        assert!(!passed);
+        assert_eq!(
+            line,
+            "FAIL: at least one capture method and no hardware encoder work"
+        );
+        let (passed, line) = closing_line(false, &[good]);
+        assert!(!passed);
+        assert_eq!(
+            line,
+            "FAIL: no capture method and at least one hardware encoder work"
+        );
+        assert!(!closing_line(true, &[]).0);
     }
 
     #[test]
