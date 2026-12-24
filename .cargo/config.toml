@@ -1,0 +1,4 @@
+# Builds Microsoft's C runtime into the program. VCRUNTIME140.dll is not part of Windows, so
+# without this the program does not start on a PC that never got the Visual C++ package.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

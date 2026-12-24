@@ -1,0 +1,147 @@
+// What every Windows module needs: start-up, error texts and waiting with a limit.
+//
+// COM: `join_mta` takes one reference on the process's multithreaded apartment and keeps it until
+// the process ends. No thread initialises COM itself, so there is nothing to balance per thread:
+// a plain thread belongs to that apartment for as long as it exists. The reference is never given
+// back because a thread left behind by `finish_within` may still use COM objects.
+
+use std::sync::{OnceLock, mpsc};
+use std::time::Duration;
+use windows::Win32::Foundation::FreeLibrary;
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
+use windows::Win32::System::Com::{
+    APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, CoGetApartmentType, CoIncrementMTAUsage,
+};
+use windows::Win32::System::Diagnostics::Debug::{
+    FORMAT_MESSAGE_FROM_HMODULE, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW,
+};
+use windows::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::core::{Error, HRESULT, PWSTR, w};
+
+/// Call once when the program starts, before anything asks Windows about displays or windows.
+pub fn init() {
+    // Without this Windows reports scaled sizes for displays with a scale above 100%.
+    // SAFETY: takes a constant and touches no memory of ours.
+    let result =
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // It fails when the awareness is already set, which leaves nothing to do.
+    let _ = result;
+}
+
+/// Ends the program at once. A normal exit runs the clean-up code of the graphics drivers, which
+/// can wait forever for a driver thread that was left behind.
+pub fn exit(code: u8) -> ! {
+    // SAFETY: the pseudo handle of this process is always valid and needs no closing.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), u32::from(code)) };
+    std::process::exit(i32::from(code))
+}
+
+/// Makes sure the calling thread is in the multithreaded apartment, so COM pointers can go from
+/// thread to thread without marshalling.
+pub(crate) fn join_mta() -> Result<(), String> {
+    static MTA: OnceLock<Result<(), String>> = OnceLock::new();
+    MTA.get_or_init(|| {
+        // SAFETY: no arguments. The cookie is dropped on purpose; see the top of this file.
+        match unsafe { CoIncrementMTAUsage() } {
+            Ok(_) => Ok(()),
+            Err(e) => Err(failed("CoIncrementMTAUsage", &e)),
+        }
+    })
+    .clone()?;
+    let mut kind = APTTYPE::default();
+    let mut qualifier = APTTYPEQUALIFIER::default();
+    // SAFETY: both pointers are to live local variables of the right type.
+    unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }
+        .map_err(|e| failed("CoGetApartmentType", &e))?;
+    if kind == APTTYPE_MTA {
+        Ok(())
+    } else {
+        Err("called on a thread that is in a single-threaded COM apartment".into())
+    }
+}
+
+/// Text for a failed call: its name, the HRESULT and what Windows says about it.
+pub(crate) fn failed(call: &str, error: &Error) -> String {
+    let code = error.code();
+    let mut text = error.message();
+    if text.trim().is_empty() {
+        text = media_foundation_message(code);
+    }
+    // Some messages have line breaks inside.
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = if text.is_empty() {
+        "(Windows has no message for this code)"
+    } else {
+        &text
+    };
+    format!("{call} failed: 0x{:08X} {text}", code.0)
+}
+
+/// Windows keeps the messages for Media Foundation's codes in a DLL of their own.
+fn media_foundation_message(code: HRESULT) -> String {
+    // SAFETY: a constant name, and loading as data runs no code from the file.
+    let Ok(module) = (unsafe {
+        LoadLibraryExW(
+            w!("mferror.dll"),
+            None,
+            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }) else {
+        return String::new();
+    };
+    let mut buffer = [0u16; 512];
+    // SAFETY: `module` is loaded until the FreeLibrary below, the buffer is ours and its true
+    // length is given, and IGNORE_INSERTS means no argument list is read.
+    let length = unsafe {
+        FormatMessageW(
+            FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS,
+            Some(module.0),
+            code.0 as u32,
+            0,
+            PWSTR(buffer.as_mut_ptr()),
+            buffer.len() as u32,
+            None,
+        )
+    };
+    // SAFETY: balances the LoadLibraryExW above; nothing points into the module any more.
+    let _ = unsafe { FreeLibrary(module) };
+    String::from_utf16_lossy(&buffer[..(length as usize).min(buffer.len())])
+}
+
+/// True when the graphics device is gone and everything made from it must be made again.
+pub(crate) fn device_lost(error: &Error) -> bool {
+    matches!(
+        error.code(),
+        DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET
+    )
+}
+
+/// Windows strings in fixed arrays end at the first zero.
+pub(crate) fn wide(text: &[u16]) -> String {
+    let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+    String::from_utf16_lossy(&text[..end])
+}
+
+/// Runs `work` on a thread of its own and waits for it no longer than `limit`. When a driver has
+/// stopped responding, the thread is left behind with everything it owns. True when it finished.
+pub(crate) fn finish_within(
+    limit: Duration,
+    name: &str,
+    work: impl FnOnce() + Send + 'static,
+) -> bool {
+    let (done, finished) = mpsc::channel::<()>();
+    let started = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            work();
+            drop(done);
+        });
+    // Nothing is ever sent: the wait ends when the thread drops its end.
+    started.is_ok() && finished.recv_timeout(limit) != Err(mpsc::RecvTimeoutError::Timeout)
+}

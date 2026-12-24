@@ -106,7 +106,7 @@ pub struct ReportFile {
 
 impl ReportFile {
     pub fn open(started: Instant) -> ReportFile {
-        let file = match report_path() {
+        let file = match beside_program("tailremote-report.txt") {
             Some(path) => OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -140,12 +140,60 @@ impl ReportFile {
     }
 }
 
-fn report_path() -> Option<PathBuf> {
-    let path = std::env::current_exe()
-        .ok()?
-        .parent()?
-        .join("tailremote-report.txt");
-    Some(path)
+/// Writes the self-test's report to the console and to a file, which replaces an
+/// older one. Without the file the report still goes to the console.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Tee<W> {
+    console: W,
+    file: Option<File>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<W: Write> Tee<W> {
+    pub fn create(path: Option<PathBuf>, console: W) -> Self {
+        let file = path
+            .ok_or_else(|| std::io::Error::other("program path unknown"))
+            .and_then(File::create)
+            .map_err(|e| warn("the report file", &e))
+            .ok();
+        Tee { console, file }
+    }
+
+    /// True while everything written so far is in the file too.
+    pub fn has_file(&self) -> bool {
+        self.file.is_some()
+    }
+
+    fn file(&mut self, step: impl FnOnce(&mut File) -> std::io::Result<()>) {
+        if let Some(file) = &mut self.file
+            && let Err(e) = step(file)
+        {
+            eprintln!(
+                "Warning: cannot write the report file ({e}); the report goes to this window only."
+            );
+            self.file = None;
+        }
+    }
+}
+
+impl<W: Write> Write for Tee<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        // A closed console must not keep the report out of the file.
+        let _ = self.console.write_all(data);
+        self.file(|f| f.write_all(data));
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = self.console.flush();
+        // All the way to the disk: a bad driver can take the whole PC down.
+        self.file(|f| f.sync_data());
+        Ok(())
+    }
+}
+
+pub fn beside_program(name: &str) -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join(name))
 }
 
 fn warn(what: &str, e: &std::io::Error) {
@@ -162,6 +210,32 @@ mod tests {
             id: id.into(),
             frames,
             elapsed: Duration::from_secs(secs),
+        }
+    }
+
+    #[test]
+    fn tee_writes_both_and_replaces_an_older_file() {
+        let path = std::env::temp_dir().join(format!("tailremote-tee-{}", std::process::id()));
+        std::fs::write(&path, "an older and much longer report").unwrap();
+        let mut tee = Tee::create(Some(path.clone()), Vec::new());
+        writeln!(tee, "one {}", 1).unwrap();
+        tee.flush().unwrap();
+        writeln!(tee, "two").unwrap();
+        assert!(tee.has_file());
+        assert_eq!(tee.console, b"one 1\ntwo\n");
+        assert_eq!(std::fs::read(&path).unwrap(), b"one 1\ntwo\n");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn tee_goes_on_without_a_file() {
+        let nowhere = std::env::temp_dir().join("tailremote-no-such-folder/report");
+        for path in [None, Some(nowhere)] {
+            let mut tee = Tee::create(path, Vec::new());
+            assert!(!tee.has_file());
+            writeln!(tee, "still here").unwrap();
+            tee.flush().unwrap();
+            assert_eq!(tee.console, b"still here\n");
         }
     }
 

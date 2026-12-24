@@ -1,0 +1,879 @@
+// `tailremote selftest`: tries every part of the video path on this PC and reports how it went.
+//
+// The report must never tell what is on the screen or whose PC it is. Of captured pictures it
+// has only the number, the size and the times, and everything that is converted and encoded is
+// a generated pattern.
+//
+// Threads: the caller's thread only writes the report. Every check runs on a thread of its own
+// with a time limit and is left behind when it passes that. The capture check starts one more
+// thread for the window it films.
+
+use crate::capture::dxgi::Dxgi;
+use crate::capture::wgc::Wgc;
+use crate::capture::{Capture, Captured};
+use crate::convert::{Converter, create_texture, describe, staging_texture, texture_desc};
+use crate::display::{Display, create_device, displays};
+use crate::encode::{Encoder, EncoderConfig};
+use crate::policy::{BARS, Output, Pattern, bt709, check_outputs, percentile};
+use crate::sys::failed;
+use protocol::media::{VideoCodec, has_parameter_sets};
+use std::any::Any;
+use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use windows::Wdk::System::SystemServices::RtlGetVersion;
+use windows::Win32::Foundation::{
+    COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice};
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, FillRect, GdiFlush, GetDC, ReleaseDC,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+    RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow, UnregisterClassW, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{Error, Interface, PCWSTR, w};
+
+const CAPTURE_TIME: Duration = Duration::from_secs(3);
+const CAPTURE_LIMIT: Duration = Duration::from_secs(15);
+const CONVERT_LIMIT: Duration = Duration::from_secs(10);
+const ENCODE_LIMIT: Duration = Duration::from_secs(35);
+/// Rounding on the card may differ by one step from ours, and its filter by another.
+const COLOUR_TOLERANCE: u8 = 2;
+
+const FRAMES: usize = 240;
+/// The frames that must be keyframes: the first, and one in the middle that is asked for.
+const KEYS: [usize; 2] = [0, FRAMES / 2];
+const BITRATE: u32 = 40_000_000;
+const MAX_FPS: u32 = 120;
+/// Time for all frames together. Only a slow software encoder comes near it.
+const SUBMIT_LIMIT: Duration = Duration::from_secs(20);
+const CREDIT_LIMIT: Duration = Duration::from_secs(2);
+/// How many frames more to give an encoder that seems to hold some back.
+const EXTRA: usize = 4;
+
+/// Runs all checks. True when at least one capture method and one hardware encoder passed.
+pub fn run_selftest(report: &mut dyn Write) -> bool {
+    let mut report = Report {
+        out: report,
+        started: Instant::now(),
+    };
+    report.line(&format!(
+        "tailremote {} selftest",
+        env!("CARGO_PKG_VERSION")
+    ));
+    report.line(&windows_version());
+    let found = displays();
+    for d in &found {
+        report.line(&describe_display(d));
+    }
+    if found.is_empty() {
+        report.line("FAIL displays: Windows reports none");
+    }
+    let targets: Vec<Target> = found.iter().map(Target::new).collect();
+    drop(found);
+
+    let (mut captured, mut encoded) = (false, false);
+    for target in targets {
+        let id = target.id.clone();
+        for method in [Method::Wgc, Method::Dxgi] {
+            let target = target.clone();
+            captured |= report.check(
+                &format!("capture {} on {id}", method.name()),
+                CAPTURE_LIMIT,
+                move |log| check_capture(&target, method, log),
+            );
+        }
+        let copy = target.clone();
+        report.check(&format!("conversion on {id}"), CONVERT_LIMIT, move |_| {
+            check_conversion(&copy)
+        });
+        for (codec, software) in [
+            (VideoCodec::H265, false),
+            (VideoCodec::H264, false),
+            (VideoCodec::H264, true),
+        ] {
+            let target = target.clone();
+            let kind = if software { "software" } else { "hardware" };
+            let passed = report.check(
+                &format!("{} {kind} encoder on {id}", codec.as_str()),
+                ENCODE_LIMIT,
+                move |log| check_encoder(&target, codec, software, log),
+            );
+            encoded |= passed && !software;
+        }
+    }
+    let passed = captured && encoded;
+    report.line(&format!(
+        "{}: {} capture method and {} hardware encoder work",
+        if passed { "PASS" } else { "FAIL" },
+        if captured { "at least one" } else { "no" },
+        if encoded { "at least one" } else { "no" },
+    ));
+    passed
+}
+
+struct Report<'a> {
+    out: &'a mut dyn Write,
+    started: Instant,
+}
+
+impl Report<'_> {
+    /// Flushed every time, so the last line is there even when the PC stops working.
+    fn line(&mut self, text: &str) {
+        let time = self.started.elapsed().as_secs_f64();
+        // The caller knows when its file cannot be written; the checks go on regardless.
+        let _ = writeln!(self.out, "{time:6.1}s {text}");
+        let _ = self.out.flush();
+    }
+
+    /// Runs one check on its own thread. `body` returns what to say behind PASS or FAIL.
+    fn check(
+        &mut self,
+        name: &str,
+        limit: Duration,
+        body: impl FnOnce(&Log) -> Result<String, String> + Send + 'static,
+    ) -> bool {
+        self.line(&format!("starting {name}"));
+        let (sender, news) = mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("check".into())
+            .spawn(move || {
+                let log = Log(sender);
+                let result = catch_unwind(AssertUnwindSafe(|| body(&log)))
+                    .unwrap_or_else(|panic| Err(crash(&*panic)));
+                let _ = log.0.send(News::Done(result));
+            });
+        let result = match started {
+            Err(e) => Err(format!("cannot start a thread: {e}")),
+            Ok(_) => {
+                let deadline = Instant::now() + limit;
+                loop {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    match news.recv_timeout(left) {
+                        Ok(News::Line(text)) => self.line(&format!("  {text}")),
+                        // The thread is not joined: its end runs clean-up code of the driver,
+                        // which could block.
+                        Ok(News::Done(result)) => break result,
+                        Err(RecvTimeoutError::Disconnected) => {
+                            break Err("the check ended without a result".into());
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            break Err(format!(
+                                "not finished after {} s, so Windows or the driver does not respond",
+                                limit.as_secs()
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+        match &result {
+            Ok(text) => self.line(&format!("PASS {name}: {text}")),
+            Err(text) => self.line(&format!("FAIL {name}: {text}")),
+        }
+        result.is_ok()
+    }
+}
+
+fn crash(panic: &(dyn Any + Send)) -> String {
+    let text = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no reason given");
+    format!("the check crashed: {text}")
+}
+
+enum News {
+    Line(String),
+    Done(Result<String, String>),
+}
+
+/// Extra lines from a running check.
+struct Log(mpsc::Sender<News>);
+
+impl Log {
+    fn line(&self, text: String) {
+        // After a timeout nobody listens any more.
+        let _ = self.0.send(News::Line(text));
+    }
+}
+
+/// What a check needs to know about a display. It looks the display up again itself because the
+/// Windows objects belong to the thread that got them.
+#[derive(Clone)]
+struct Target {
+    id: String,
+    width: u32,
+    height: u32,
+    refresh: u32,
+}
+
+impl Target {
+    fn new(d: &Display) -> Self {
+        Self {
+            id: d.info.id.clone(),
+            // Video needs even sizes.
+            width: d.info.pixel_width & !1,
+            height: d.info.pixel_height & !1,
+            refresh: d.info.refresh_rate,
+        }
+    }
+}
+
+fn find(id: &str) -> Result<Display, String> {
+    displays()
+        .into_iter()
+        .find(|d| d.info.id == id)
+        .ok_or_else(|| format!("{id} is gone"))
+}
+
+fn windows_version() -> String {
+    let mut info = OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the pointer is to a live local with its size filled in. Unlike GetVersionEx it tells
+    // the truth to programs without a manifest.
+    let status = unsafe { RtlGetVersion(&mut info) };
+    if status.is_err() {
+        return format!("Windows version unknown: RtlGetVersion 0x{:08X}", status.0);
+    }
+    // Windows 11 still calls itself 10.0.
+    let name = match (info.dwMajorVersion, info.dwBuildNumber) {
+        (10, 22000..) => "11",
+        (10, _) => "10",
+        _ => "",
+    };
+    format!(
+        "Windows {name} ({}.{}.{})",
+        info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
+    )
+}
+
+fn describe_display(d: &Display) -> String {
+    let i = &d.info;
+    format!(
+        "{}: {}x{} at {} Hz{}, HDR {}, {}, driver {}",
+        i.id,
+        i.pixel_width,
+        i.pixel_height,
+        i.refresh_rate,
+        if i.primary { ", primary" } else { "" },
+        d.hdr()
+            .map_or("unknown", |on| if on { "on" } else { "off" }),
+        i.gpu,
+        driver_version(&d.adapter),
+    )
+}
+
+fn driver_version(adapter: &IDXGIAdapter1) -> String {
+    // SAFETY: the pointer is to a constant interface id.
+    match unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) } {
+        Ok(v) => {
+            let part = |shift: u32| (v >> shift) & 0xffff;
+            format!("{}.{}.{}.{}", part(48), part(32), part(16), part(0))
+        }
+        Err(e) => format!("unknown ({})", failed("CheckInterfaceSupport", &e)),
+    }
+}
+
+fn ms(time: Option<Duration>) -> String {
+    time.map_or("-".into(), |t| {
+        format!("{:.1} ms", t.as_secs_f64() * 1000.0)
+    })
+}
+
+/// Drops something that must not take long and says so when it does.
+fn close(log: &Log, what: &str, value: impl Sized) {
+    let started = Instant::now();
+    drop(value);
+    let took = started.elapsed();
+    if took > Duration::from_millis(500) {
+        log.line(format!("closing the {what} took {}", ms(Some(took))));
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Method {
+    Wgc,
+    Dxgi,
+}
+
+impl Method {
+    fn name(self) -> &'static str {
+        match self {
+            Method::Wgc => "wgc",
+            Method::Dxgi => "dxgi",
+        }
+    }
+
+    fn open(self, id: &str, log: &Log) -> Result<Box<dyn Capture>, String> {
+        let display = find(id)?;
+        let device = create_device(&display.adapter)?;
+        Ok(match self {
+            Method::Wgc => {
+                let wgc = Wgc::open(&display, &device, false)?;
+                for refusal in wgc.refused() {
+                    log.line(format!("not available: {refusal}"));
+                }
+                Box::new(wgc)
+            }
+            Method::Dxgi => Box::new(Dxgi::open(&display, &device)?),
+        })
+    }
+}
+
+fn check_capture(target: &Target, method: Method, log: &Log) -> Result<String, String> {
+    let window = Animation::start(target.id.clone())?;
+    let started = Instant::now();
+    let mut capture = method.open(&target.id, log)?;
+    let mut ages = Vec::new();
+    let (mut first, mut last) = (None, None);
+    let (mut empty, mut reopened) = (0, 0);
+    let mut size = (0, 0);
+    while started.elapsed() < CAPTURE_TIME {
+        match capture.next(Duration::from_millis(100))? {
+            Captured::Frame {
+                texture,
+                captured_at,
+            } => {
+                let now = Instant::now();
+                ages.push(now.saturating_duration_since(captured_at));
+                first.get_or_insert(now);
+                last = Some(now);
+                let desc = describe(&texture);
+                size = (desc.Width, desc.Height);
+            }
+            Captured::Nothing => empty += 1,
+            Captured::Recreate => {
+                reopened += 1;
+                if reopened > 5 {
+                    return Err("the capture asks to be opened again and again".into());
+                }
+                close(log, "capture", capture);
+                // The display may be in the middle of a change.
+                std::thread::sleep(Duration::from_millis(300));
+                capture = method.open(&target.id, log)?;
+            }
+        }
+    }
+    close(log, "capture", capture);
+    close(log, "window", window);
+    log.line(format!(
+        "{empty} waits without a frame, opened again {reopened} times"
+    ));
+    let (Some(first), Some(last)) = (first, last) else {
+        return Err(format!("no frame in {} s", CAPTURE_TIME.as_secs()));
+    };
+    let seconds = (last - first).as_secs_f64();
+    let rate = if seconds > 0.0 {
+        (ages.len() - 1) as f64 / seconds
+    } else {
+        0.0
+    };
+    Ok(format!(
+        "{} frames of {}x{}, {rate:.1} per second on a {} Hz display, age p50 {} p95 {}, first after {}",
+        ages.len(),
+        size.0,
+        size.1,
+        target.refresh,
+        ms(percentile(&ages, 50)),
+        ms(percentile(&ages, 95)),
+        ms(Some(first - started)),
+    ))
+}
+
+/// A small window that changes with every refresh of the display, so there is something to
+/// capture. Closes when dropped.
+struct Animation {
+    stop: Arc<AtomicBool>,
+    stopped: mpsc::Receiver<()>,
+}
+
+impl Animation {
+    fn start(id: String) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready, is_ready) = mpsc::channel();
+        let (done, stopped) = mpsc::channel::<()>();
+        let stop_flag = stop.clone();
+        std::thread::Builder::new()
+            .name("window".into())
+            .spawn(move || {
+                if let Err(e) = animate(&id, &ready, &stop_flag) {
+                    let _ = ready.send(Err(e));
+                }
+                drop(done);
+            })
+            .map_err(|e| format!("cannot start the window thread: {e}"))?;
+        let window = Self { stop, stopped };
+        is_ready
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "the test window did not open within 5 s")??;
+        Ok(window)
+    }
+}
+
+impl Drop for Animation {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Ends when the thread drops its end, or after the limit.
+        let _ = self.stopped.recv_timeout(Duration::from_secs(1));
+    }
+}
+
+const WINDOW_CLASS: PCWSTR = w!("tailremote-selftest");
+const WINDOW: (i32, i32) = (320, 180);
+const BLOCK: i32 = 60;
+
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: passes on exactly what Windows gave us.
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// The window thread. It makes the window, serves its messages and draws, because Windows ties
+/// all of that to one thread.
+fn animate(
+    id: &str,
+    ready: &mpsc::Sender<Result<(), String>>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
+    let display = find(id)?;
+    // SAFETY: no name means this program, which stays loaded.
+    let instance = unsafe { GetModuleHandleW(None) }.map_err(|e| failed("GetModuleHandleW", &e))?;
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(window_proc),
+        hInstance: instance.into(),
+        lpszClassName: WINDOW_CLASS,
+        ..Default::default()
+    };
+    // SAFETY: the struct is a live local, its name is a constant and `window_proc` never goes away.
+    if unsafe { RegisterClassW(&class) } == 0 {
+        let error = Error::from_thread();
+        // Left over from a window thread that did not end in time.
+        if error.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+            return Err(failed("RegisterClassW", &error));
+        }
+    }
+    // SAFETY: the class is registered and nothing is passed that has to outlive the call.
+    let window = unsafe {
+        CreateWindowExW(
+            // On top, but without taking the keyboard or a place in the taskbar.
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WINDOW_CLASS,
+            w!("tailremote selftest"),
+            WS_POPUP,
+            display.bounds.left + 40,
+            display.bounds.top + 40,
+            WINDOW.0,
+            WINDOW.1,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+    }
+    .map_err(|e| failed("CreateWindowExW", &e))?;
+    // SAFETY: the window is ours. The result only tells whether it was visible before.
+    let _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+    let mut step = 0;
+    let mut announced = false;
+    while !stop.load(Ordering::Relaxed) {
+        let mut message = MSG::default();
+        // SAFETY: `message` is a live local, filled before it is dispatched, and the window
+        // belongs to this thread.
+        unsafe {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&message);
+            }
+        }
+        draw(window, step);
+        step += 1;
+        if !announced {
+            announced = true;
+            let _ = ready.send(Ok(()));
+        }
+        // SAFETY: a plain call on a live interface.
+        if unsafe { display.output.WaitForVBlank() }.is_err() {
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+    // SAFETY: the window and the class are ours, and this is the thread that made them.
+    unsafe {
+        let _ = DestroyWindow(window);
+        let _ = UnregisterClassW(WINDOW_CLASS, Some(instance.into()));
+    }
+    Ok(())
+}
+
+/// A light block that slides over a dark window.
+fn draw(window: HWND, step: i32) {
+    const DARK: COLORREF = COLORREF(0x0040_3020);
+    const LIGHT: COLORREF = COLORREF(0x0000_C0F0);
+    let left = step * 4 % (WINDOW.0 - BLOCK);
+    // Three parts side by side: painting one over the other would flicker.
+    let parts = [
+        (0, left, DARK),
+        (left, left + BLOCK, LIGHT),
+        (left + BLOCK, WINDOW.0, DARK),
+    ];
+    // SAFETY: the window belongs to this thread. The device context and each brush are released
+    // here, after their last use, and FillRect only reads the live local rectangle.
+    unsafe {
+        let context = GetDC(Some(window));
+        for (left, right, colour) in parts {
+            let area = RECT {
+                left,
+                top: 0,
+                right,
+                bottom: WINDOW.1,
+            };
+            let brush = CreateSolidBrush(colour);
+            FillRect(context, &area, brush);
+            let _ = DeleteObject(brush.into());
+        }
+        ReleaseDC(Some(window), context);
+        // GDI collects commands; the desktop must see them before the next refresh.
+        let _ = GdiFlush();
+    }
+}
+
+/// The generated picture on the graphics card.
+struct Picture {
+    pattern: Pattern,
+    context: ID3D11DeviceContext,
+    texture: ID3D11Texture2D,
+    width: u32,
+}
+
+impl Picture {
+    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self, String> {
+        let pattern = Pattern::new(width, height);
+        let texture = create_texture(
+            device,
+            &texture_desc(
+                width,
+                height,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ),
+        )?;
+        // SAFETY: a plain call on a live interface.
+        let context = unsafe { device.GetImmediateContext() }
+            .map_err(|e| failed("GetImmediateContext", &e))?;
+        let picture = Self {
+            pattern,
+            context,
+            texture,
+            width,
+        };
+        picture.upload(&picture.pattern.base(), 0, height);
+        Ok(picture)
+    }
+
+    /// Replaces the moving part.
+    fn show(&self, frame: usize) {
+        let (top, rows) = self.pattern.strip_rows();
+        self.upload(self.pattern.strip(frame), top, rows);
+    }
+
+    fn upload(&self, pixels: &[u8], top: u32, rows: u32) {
+        let row = self.width * 4;
+        assert!(pixels.len() >= row as usize * rows as usize);
+        let area = D3D11_BOX {
+            left: 0,
+            top,
+            front: 0,
+            right: self.width,
+            bottom: top + rows,
+            back: 1,
+        };
+        // SAFETY: the area lies inside the texture, and `pixels` has `rows` rows of `row` bytes,
+        // checked above. Direct3D copies them before returning.
+        unsafe {
+            self.context.UpdateSubresource(
+                &self.texture,
+                0,
+                Some(&area),
+                pixels.as_ptr().cast(),
+                row,
+                0,
+            );
+        }
+    }
+}
+
+fn check_conversion(target: &Target) -> Result<String, String> {
+    let (width, height) = (target.width, target.height);
+    let device = create_device(&find(&target.id)?.adapter)?;
+    let picture = Picture::new(&device, width, height)?;
+    let mut converter = Converter::new(&device, width, height)?;
+    let nv12 = converter.convert(&picture.texture)?;
+    let staging = staging_texture(&device, width, height)?;
+    let context = &picture.context;
+    // SAFETY: both textures belong to this device and have the same size, format and level.
+    unsafe { context.CopyResource(&staging, nv12) };
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: a staging texture made for reading; `mapped` is a live local.
+    unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+        .map_err(|e| failed("Map", &e))?;
+    let pitch = mapped.RowPitch as usize;
+    let found: Vec<[u8; 3]> = (0..BARS.len())
+        .map(|bar| {
+            let (x, y) = picture.pattern.bar_centre(bar);
+            let (x, y) = (x as usize, y as usize);
+            let chroma = pitch * (height as usize + y / 2) + x;
+            // SAFETY: mapped NV12 is height rows of luma, then height / 2 rows of chroma pairs,
+            // each `pitch` bytes long. The bar's centre is inside the picture and x is even, so
+            // all three bytes are inside that memory.
+            unsafe {
+                let start = mapped.pData.cast::<u8>().cast_const();
+                [
+                    start.add(pitch * y + x).read(),
+                    start.add(chroma).read(),
+                    start.add(chroma + 1).read(),
+                ]
+            }
+        })
+        .collect();
+    // SAFETY: balances the Map above; `mapped` is not used any more.
+    unsafe { context.Unmap(&staging, 0) };
+
+    let (difference, bar) = (0..BARS.len())
+        .map(|bar| {
+            let want = bt709(BARS[bar]);
+            let most = (0..3).map(|i| want[i].abs_diff(found[bar][i])).max();
+            (most.unwrap_or(0), bar)
+        })
+        .max()
+        .unwrap_or_default();
+    if difference > COLOUR_TOLERANCE {
+        return Err(format!(
+            "colours are off by up to {difference} steps of 255: RGB {:?} became YCbCr {:?} instead of {:?}",
+            BARS[bar],
+            found[bar],
+            bt709(BARS[bar])
+        ));
+    }
+    Ok(format!(
+        "{width}x{height}, largest colour difference {difference} of 255"
+    ))
+}
+
+/// One encoder output.
+struct Got {
+    captured_at: Instant,
+    encoded_at: Instant,
+    key: bool,
+    parameter_sets: bool,
+    bytes: usize,
+    /// The first bytes, to see what is wrong when it is not a proper stream.
+    head: Vec<u8>,
+}
+
+fn check_encoder(
+    target: &Target,
+    codec: VideoCodec,
+    software: bool,
+    log: &Log,
+) -> Result<String, String> {
+    let (width, height) = (target.width, target.height);
+    let fps = target.refresh.clamp(1, MAX_FPS);
+    let device = create_device(&find(&target.id)?.adapter)?;
+    let picture = Picture::new(&device, width, height)?;
+    let mut converter = Converter::new(&device, width, height)?;
+
+    let got: Arc<Mutex<Vec<Got>>> = Arc::default();
+    let sink = got.clone();
+    let config = EncoderConfig {
+        device,
+        codec,
+        software,
+        width,
+        height,
+        fps,
+        bitrate: BITRATE,
+    };
+    let encoder = Encoder::open(
+        config,
+        Box::new(move |f| {
+            let head = &f.data[..f.data.len().min(4096)];
+            let got = Got {
+                captured_at: f.captured_at,
+                encoded_at: f.encoded_at,
+                key: f.key,
+                parameter_sets: f.key && has_parameter_sets(codec, head),
+                bytes: f.data.len(),
+                head: head[..head.len().min(16)].to_vec(),
+            };
+            sink.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(got);
+        }),
+    )?;
+    log.line(format!("encoder: {}", encoder.name()));
+    let refused = encoder.refused();
+    for refusal in &refused {
+        log.line(format!("refused setting: {refusal}"));
+    }
+
+    let count = || got.lock().unwrap_or_else(PoisonError::into_inner).len();
+    let mut submitted = Vec::new();
+    let interval = Duration::from_secs(1) / fps;
+    let started = Instant::now();
+    let mut submit = |frame: usize, submitted: &mut Vec<Instant>| {
+        let context = |e| format!("{e}; {frame} frames went in and {} came out", count());
+        wait_for_credit(&encoder).map_err(context)?;
+        picture.show(frame);
+        let nv12 = converter.convert(&picture.texture)?;
+        let now = Instant::now();
+        encoder
+            .submit(nv12, now, KEYS.contains(&frame))
+            .map_err(context)?;
+        submitted.push(now);
+        Ok::<(), String>(())
+    };
+    for frame in 0..FRAMES {
+        let due = started + interval * frame as u32;
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        submit(frame, &mut submitted)?;
+        if frame + 1 < FRAMES && started.elapsed() > SUBMIT_LIMIT {
+            return Err(format!(
+                "too slow: only {} of {FRAMES} frames in {} s",
+                frame + 1,
+                SUBMIT_LIMIT.as_secs()
+            ));
+        }
+    }
+    let took = started.elapsed();
+
+    // An encoder that holds frames back only gives them up when it gets more.
+    wait_for_outputs(&count);
+    let mut extra = 0;
+    while count() < FRAMES && extra < EXTRA {
+        submit(FRAMES + extra, &mut submitted)?;
+        extra += 1;
+        wait_for_outputs(&count);
+    }
+    let error = encoder.error();
+    // What it only refused while running, such as a keyframe on request.
+    for refusal in encoder.refused().iter().filter(|r| !refused.contains(r)) {
+        log.line(format!("refused setting: {refusal}"));
+    }
+    close(log, "encoder", encoder);
+    if let Some(error) = error {
+        return Err(error);
+    }
+
+    let got = std::mem::take(&mut *got.lock().unwrap_or_else(PoisonError::into_inner));
+    let frame_of = |g: &Got| submitted.iter().position(|s| *s == g.captured_at);
+    // Leave out what came of the extra frames.
+    let got: Vec<Got> = got
+        .into_iter()
+        .filter(|g| frame_of(g).is_none_or(|f| f < FRAMES))
+        .collect();
+    if extra > 0 && got.len() == FRAMES {
+        log.line(format!("holds back {extra} frames until it gets more"));
+    }
+    let outputs: Vec<Output> = got
+        .iter()
+        .map(|g| Output {
+            frame: frame_of(g),
+            key: g.key,
+            parameter_sets: g.parameter_sets,
+        })
+        .collect();
+    let times: Vec<Duration> = got
+        .iter()
+        .map(|g| g.encoded_at.saturating_duration_since(g.captured_at))
+        .collect();
+    let bytes: usize = got.iter().map(|g| g.bytes).sum();
+    let largest = got.iter().max_by_key(|g| g.bytes);
+    let keys: Vec<String> = got
+        .iter()
+        .zip(&outputs)
+        .filter(|(g, _)| g.key)
+        .map(|(g, o)| {
+            let frame = o.frame.map_or("?".into(), |f| f.to_string());
+            format!("{frame} ({} kB)", g.bytes / 1000)
+        })
+        .collect();
+    let yes_no = |yes: bool| if yes { "yes" } else { "no" };
+    log.line(format!(
+        "first output is a keyframe: {}, with parameter sets: {}",
+        yes_no(got.first().is_some_and(|g| g.key)),
+        yes_no(got.first().is_some_and(|g| g.parameter_sets)),
+    ));
+    log.line(format!(
+        "keyframes: {}; largest frame {} kB; longest time {}",
+        if keys.is_empty() {
+            "none".into()
+        } else {
+            keys.join(", ")
+        },
+        largest.map_or(0, |g| g.bytes / 1000),
+        ms(percentile(&times, 100)),
+    ));
+    let summary = format!(
+        "{width}x{height} at {:.1} of {fps} frames per second, time p50 {} p95 {}, {:.1} of {} Mbit/s",
+        FRAMES as f64 / took.as_secs_f64(),
+        ms(percentile(&times, 50)),
+        ms(percentile(&times, 95)),
+        bytes as f64 * 8.0 / took.as_secs_f64() / 1e6,
+        BITRATE / 1_000_000,
+    );
+    check_outputs(FRAMES, &KEYS, &outputs).map_err(|e| {
+        let head = got.first().map_or(&[][..], |g| &g.head);
+        format!("{e}; {summary}; the first output starts with {head:02X?}")
+    })?;
+    Ok(summary)
+}
+
+fn wait_for_credit(encoder: &Encoder) -> Result<(), String> {
+    let deadline = Instant::now() + CREDIT_LIMIT;
+    while encoder.credits() == 0 {
+        if let Some(error) = encoder.error() {
+            return Err(error);
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the encoder wanted no frame for {} s",
+                CREDIT_LIMIT.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    Ok(())
+}
+
+/// Waits until all frames are out, or until none has come for a while.
+fn wait_for_outputs(count: &dyn Fn() -> usize) {
+    let mut seen = count();
+    let mut since = Instant::now();
+    while seen < FRAMES && since.elapsed() < Duration::from_millis(500) {
+        std::thread::sleep(Duration::from_millis(5));
+        let now = count();
+        if now != seen {
+            seen = now;
+            since = Instant::now();
+        }
+    }
+}

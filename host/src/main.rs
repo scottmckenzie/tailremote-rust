@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-// The report and the server are used by the Windows build once Task 8 adds its platform.
+// The Windows build uses the report and the server once Task 9 adds its platform.
 #![cfg_attr(windows, allow(dead_code))]
 
 mod report;
@@ -114,6 +114,8 @@ fn local_ipv4() -> Vec<Ipv4Addr> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    win::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match parse_args(&args) {
@@ -126,19 +128,39 @@ fn main() -> ExitCode {
             capture,
             codec,
         }) => stream(port, capture, codec),
-        Ok(Command::Selftest | Command::Flash) => not_built_yet(),
+        Ok(Command::Selftest) => selftest(),
+        Ok(Command::Flash) => flash(),
     }
 }
 
+/// Shows the self-test's report and keeps it in a file beside the program.
 #[cfg(windows)]
-fn not_built_yet() -> ExitCode {
+fn selftest() -> ExitCode {
+    const FILE: &str = "selftest-report.txt";
+    let mut out = report::Tee::create(report::beside_program(FILE), std::io::stdout());
+    let passed = win::selftest::run_selftest(&mut out);
+    if out.has_file() {
+        println!("The report is also in {FILE} beside the program.");
+    }
+    // A check that did not finish has left a thread behind, which could block a normal exit.
+    win::exit(u8::from(!passed))
+}
+
+#[cfg(not(windows))]
+fn selftest() -> ExitCode {
+    eprintln!("selftest exists only on Windows.");
+    ExitCode::FAILURE
+}
+
+#[cfg(windows)]
+fn flash() -> ExitCode {
     eprintln!("Not built yet.");
     ExitCode::FAILURE
 }
 
 #[cfg(not(windows))]
-fn not_built_yet() -> ExitCode {
-    eprintln!("selftest and flash exist only on Windows.");
+fn flash() -> ExitCode {
+    eprintln!("flash exists only on Windows.");
     ExitCode::FAILURE
 }
 
