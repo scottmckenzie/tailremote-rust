@@ -32,7 +32,7 @@ impl HttpError {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Request {
     pub method: String,
     pub path: String,
@@ -41,6 +41,35 @@ pub struct Request {
     pub body: Vec<u8>,
     pub peer: SocketAddr,
     pub local: SocketAddr,
+}
+
+// Cookies and tokens ride in headers and the query, so none of those reach a log.
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<_> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                if ["cookie", "authorization", "proxy-authorization"]
+                    .iter()
+                    .any(|n| k.eq_ignore_ascii_case(n))
+                {
+                    format!("{k}: <redacted>")
+                } else {
+                    format!("{k}: {v}")
+                }
+            })
+            .collect();
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("has_query", &!self.query.is_empty())
+            .field("headers", &headers)
+            .field("body_len", &self.body.len())
+            .field("peer", &self.peer)
+            .field("local", &self.local)
+            .finish()
+    }
 }
 
 impl Request {
@@ -52,11 +81,32 @@ impl Request {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Response {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<_> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    format!("{k}: <redacted>")
+                } else {
+                    format!("{k}: {v}")
+                }
+            })
+            .collect();
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("headers", &headers)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl Response {
@@ -325,6 +375,8 @@ impl Read for DeadlineReader {
 struct DeadlineWriter<'a> {
     stream: &'a TcpStream,
     deadline: Instant,
+    // One write call may not block longer than this, however generous the total.
+    stall: Duration,
 }
 
 impl Write for DeadlineWriter<'_> {
@@ -333,7 +385,7 @@ impl Write for DeadlineWriter<'_> {
         if left.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        self.stream.set_write_timeout(Some(left))?;
+        self.stream.set_write_timeout(Some(left.min(self.stall)))?;
         let mut s = self.stream;
         s.write(buf)
     }
@@ -356,6 +408,7 @@ fn send(stream: &TcpStream, r: &Response, close: bool, with_body: bool, idle: Du
     let mut w = DeadlineWriter {
         stream,
         deadline: Instant::now() + idle + extra,
+        stall: idle,
     };
     write_response(&mut w, r, close, with_body).is_ok()
 }
@@ -420,6 +473,15 @@ pub fn serve(
     idle: Duration,
     handler: Arc<dyn Fn(&Request) -> Response + Send + Sync>,
 ) {
+    serve_limited(listener, idle, handler, MAX_CONNECTIONS);
+}
+
+fn serve_limited(
+    listener: TcpListener,
+    idle: Duration,
+    handler: Arc<dyn Fn(&Request) -> Response + Send + Sync>,
+    max_connections: usize,
+) {
     let active = Arc::new(AtomicUsize::new(0));
     let mut backoff = Duration::from_millis(10);
     loop {
@@ -435,7 +497,7 @@ pub fn serve(
             }
         };
         backoff = Duration::from_millis(10);
-        if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+        if active.fetch_add(1, Ordering::AcqRel) >= max_connections {
             active.fetch_sub(1, Ordering::AcqRel);
             continue; // dropping the stream closes it
         }
@@ -677,6 +739,37 @@ mod tests {
         assert!(!s.contains("evil") && !s.contains("X-B") && !s.contains("X-A"));
     }
 
+    #[test]
+    fn debug_output_hides_secrets() {
+        let req = Request {
+            method: "GET".into(),
+            path: "/x".into(),
+            query: "token=TOKENVALUE".into(),
+            headers: vec![
+                ("Cookie".into(), "tailremote_session=COOKIEVALUE".into()),
+                ("authorization".into(), "Bearer BEARERVALUE".into()),
+                ("Host".into(), "myhost".into()),
+            ],
+            body: b"BODYBYTES".to_vec(),
+            peer: addr(1),
+            local: addr(2),
+        };
+        let d = format!("{req:?}");
+        for secret in ["TOKENVALUE", "COOKIEVALUE", "BEARERVALUE", "BODYBYTES"] {
+            assert!(!d.contains(secret), "{d}");
+        }
+        assert!(
+            d.contains("myhost") && d.contains("/x") && d.contains("body_len: 9"),
+            "{d}"
+        );
+        let resp = Response::error(200, "BODYBYTES").header("Set-Cookie", "s=COOKIEVALUE");
+        let d = format!("{resp:?}");
+        assert!(
+            !d.contains("COOKIEVALUE") && !d.contains("BODYBYTES"),
+            "{d}"
+        );
+    }
+
     // ---- serve ----
 
     fn start(
@@ -884,5 +977,47 @@ mod tests {
         c.write_all(b"GET /fine HTTP/1.1\r\n\r\n").unwrap();
         let (head, _) = read_response(&mut c);
         assert!(head.starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn client_that_stops_reading_loses_its_slot() {
+        // Far larger than the socket buffers on both sides, so the write must block.
+        const BODY: usize = 48 * 1024 * 1024;
+        let h: Arc<dyn Fn(&Request) -> Response + Send + Sync> =
+            Arc::new(|_| Response::json(200, "0".repeat(BODY)));
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        std::thread::spawn(move || serve_limited(l, Duration::from_millis(300), h, 1));
+
+        let mut stalled = client(a);
+        stalled.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        // The only slot is busy writing to a client that never reads.
+        std::thread::sleep(Duration::from_millis(100));
+        let mut refused = client(a);
+        assert!(is_closed(&mut refused));
+
+        // Once the write gives up the slot comes back; bounded wait, no fixed sleep.
+        let start = Instant::now();
+        loop {
+            let mut c = client(a);
+            c.write_all(b"GET /tiny HTTP/1.1\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut b = [0u8; 1];
+            if matches!(c.read(&mut b), Ok(1)) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(4), "slot never freed");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // The stalled client was cut off mid-body, not left to finish.
+        let mut got = 0usize;
+        let mut buf = vec![0u8; 1 << 20];
+        while let Ok(n) = stalled.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        assert!(got < BODY, "whole body was delivered");
     }
 }
