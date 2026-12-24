@@ -4,14 +4,30 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# A looping test video in place of Windows capture. Test builds only.
+fake = []
+
 [dependencies]
 protocol = { path = "../protocol" }
 httparse = "1"
 getrandom = "0.4"
 subtle = "2"
+mio = { version = "1", features = ["os-poll", "net"] }
+socket2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+str0m = { version = "=0.26.0", default-features = false, features = ["wincrypto"] }
+
+[target.'cfg(not(windows))'.dependencies]
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
 
 [build-dependencies]
 flate2 = "1"
 
 [dev-dependencies]
 flate2 = "1"
+
+[[test]]
+name = "session"
+required-features = ["fake"]
