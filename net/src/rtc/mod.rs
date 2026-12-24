@@ -194,6 +194,13 @@ impl SessionHandle {
     pub fn pause_sending(&self, pause: bool) {
         self.post.send(Message::Pause(pause));
     }
+
+    /// Makes one send find the socket full. Only the socket can tell the session
+    /// that it has room again.
+    #[cfg(feature = "fake")]
+    pub fn fill_socket_once(&self) {
+        self.post.send(Message::FillOnce);
+    }
 }
 
 impl Drop for SessionHandle {

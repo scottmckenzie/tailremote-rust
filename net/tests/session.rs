@@ -258,6 +258,8 @@ struct Manual {
     releases: Arc<AtomicUsize>,
     panic_on_input: bool,
     refuse_video: bool,
+    /// How long `set_fps` holds up the session thread.
+    slow_fps: Duration,
 }
 
 impl Manual {
@@ -274,11 +276,14 @@ impl Manual {
     }
 }
 
-struct ManualStream(Arc<Mutex<Vec<String>>>);
+struct ManualStream {
+    told: Arc<Mutex<Vec<String>>>,
+    slow_fps: Duration,
+}
 
 impl ManualStream {
     fn note(&self, what: String) {
-        self.0.lock().unwrap().push(what);
+        self.told.lock().unwrap().push(what);
     }
 }
 
@@ -291,6 +296,7 @@ impl VideoStream for ManualStream {
     }
     fn set_fps(&self, fps: u32) {
         self.note(format!("fps {fps}"));
+        std::thread::sleep(self.slow_fps);
     }
     fn set_show_cursor(&self, show: bool) {
         self.note(format!("cursor {show}"));
@@ -351,7 +357,10 @@ impl Platform for Manual {
             s.show_cursor
         ));
         *self.sink.lock().unwrap() = Some(sink);
-        Ok(Box::new(ManualStream(self.told.clone())))
+        Ok(Box::new(ManualStream {
+            told: self.told.clone(),
+            slow_fps: self.slow_fps,
+        }))
     }
     fn input(&self, display_id: &str) -> Result<Box<dyn InputSink>, String> {
         if display_id != "FAKE1" {
@@ -618,6 +627,30 @@ fn replace_tells_viewer() {
     assert!(wait_for(1000 * MS, || spy.fake.releases() == 1));
 }
 
+/// The text stops the old page from reconnecting and taking the session back.
+#[test]
+fn text_arrives_although_the_thread_was_busy() {
+    let manual = Arc::new(Manual {
+        slow_fps: 100 * MS,
+        ..Default::default()
+    });
+    let (session, mut viewer, sink) = connect_manual(&manual);
+    session.update(StreamUpdate {
+        fps: Some(30),
+        max_bitrate: None,
+        show_cursor: None,
+    });
+    assert!(wait_for(1000 * MS, || manual.told().last().unwrap() == "fps 30"));
+    // Gives up waiting while the thread is still busy.
+    session.close(Some("session-replaced"));
+    assert_eq!(manual.releases(), 0, "the thread was not busy");
+    // Neither of these may overtake the text.
+    sink.failed("the display is gone".into());
+    drop(session);
+    assert!(viewer.run_until(1000 * MS, |v| v.host_hung_up));
+    assert_eq!(viewer.texts, ["session-replaced"]);
+}
+
 #[test]
 fn close_is_quick_and_repeatable() {
     let spy = Spy::new();
@@ -792,6 +825,27 @@ fn backlog_counts_unsent_frames() {
     let input = viewer.input;
     viewer.send(input, true, &[2, 0, 1, 5, 0, 6, 0, 2, 0, 0, 0]);
     assert!(viewer.run_until(500 * MS, |_| spy.fake.inputs().len() == 1));
+}
+
+#[test]
+fn goes_on_by_itself_after_a_full_socket() {
+    let manual = Arc::new(Manual::default());
+    let (session, mut viewer, sink) = connect_manual(&manual);
+    let data = picture(5000);
+    let seen = viewer.frames.len();
+    for _ in 0..20 {
+        session.fill_socket_once();
+        sink.frame(frame(VideoCodec::H264, data.clone(), Instant::now()));
+        // The viewer stays silent, so nothing but the socket wakes the thread.
+        assert!(wait_for(500 * MS, || sink.backlog() == 0), "still asleep");
+    }
+    assert!(viewer.run_until(2000 * MS, |v| v.frames.len() == seen + 20));
+    assert!(
+        viewer
+            .frames
+            .iter()
+            .all(|f| f.contiguous && f.data[..] == data[..])
+    );
 }
 
 #[test]

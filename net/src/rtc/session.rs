@@ -46,6 +46,15 @@ pub fn fatal_recv_error(kind: ErrorKind) -> bool {
     )
 }
 
+/// Whether a failed read ends the session.
+fn is_fatal(e: &io::Error) -> bool {
+    // Passing errors that Rust gives no `ErrorKind` of their own.
+    const WSAENETRESET: i32 = 10052; // A packet's time to live ran out.
+    const WSAENOBUFS: i32 = 10055; // Windows was short of memory.
+    let passing = matches!(e.raw_os_error(), Some(WSAENETRESET | WSAENOBUFS));
+    !passing && fatal_recv_error(e.kind())
+}
+
 pub(super) enum Message {
     Frame(EncodedFrame, Ticket),
     /// The video stopped for good. The reason is already in `Shared`.
@@ -54,6 +63,8 @@ pub(super) enum Message {
     Close(Option<&'static str>),
     #[cfg(feature = "fake")]
     Pause(bool),
+    #[cfg(feature = "fake")]
+    FillOnce,
 }
 
 /// Sends messages to the session thread.
@@ -238,6 +249,9 @@ pub(super) struct Session {
     unsent: Option<Transmit>,
     #[cfg(feature = "fake")]
     paused: bool,
+    /// The next send finds the socket full.
+    #[cfg(feature = "fake")]
+    full_once: bool,
 
     mid: Mid,
     payload_types: PayloadTypes,
@@ -280,6 +294,8 @@ impl Session {
             unsent: None,
             #[cfg(feature = "fake")]
             paused: false,
+            #[cfg(feature = "fake")]
+            full_once: false,
             mid: p.mid,
             payload_types: p.payload_types,
             video_pts: p.payload_types.numbers(),
@@ -390,6 +406,9 @@ impl Session {
         while let Ok(message) = self.link.inbox.try_recv() {
             match message {
                 Message::Frame(frame, ticket) => self.frames.push_back((frame, ticket)),
+                // The goodbye text has to go out first. Its deadline ends the
+                // session.
+                Message::VideoFailed | Message::Close(None) if self.closing.is_some() => {}
                 Message::VideoFailed | Message::Close(None) => return Err(End::Normal),
                 Message::Update(u) => self.update(u),
                 Message::Close(Some(text)) => {
@@ -403,6 +422,8 @@ impl Session {
                 }
                 #[cfg(feature = "fake")]
                 Message::Pause(paused) => self.paused = paused,
+                #[cfg(feature = "fake")]
+                Message::FillOnce => self.full_once = true,
             }
         }
         Ok(())
@@ -521,20 +542,14 @@ impl Session {
         Ok(())
     }
 
-    fn send(&self, packet: &Transmit) -> io::Result<usize> {
-        if self.is_paused() {
+    fn send(&mut self, packet: &Transmit) -> io::Result<usize> {
+        #[cfg(feature = "fake")]
+        if self.paused || std::mem::take(&mut self.full_once) {
             return Err(ErrorKind::WouldBlock.into());
         }
         self.link
             .socket
             .send_to(&packet.contents, packet.destination)
-    }
-
-    fn is_paused(&self) -> bool {
-        #[cfg(feature = "fake")]
-        return self.paused;
-        #[cfg(not(feature = "fake"))]
-        false
     }
 
     fn retry_unsent(&mut self) -> Result<(), End> {
@@ -585,7 +600,7 @@ impl Session {
                     self.read_at = None;
                     return Ok(());
                 }
-                Err(e) if fatal_recv_error(e.kind()) => return Err(e.into()),
+                Err(e) if is_fatal(&e) => return Err(e.into()),
                 // Windows reports one of these for each packet a closed port
                 // refused, ahead of any datagrams, so read past them.
                 Err(_) => failed = true,
@@ -724,8 +739,8 @@ impl Session {
         if let Some(packet) = self.unsent.take() {
             let _ = self.send(&packet);
         }
-        // Fails while the data channels are being set up, but still queues a
-        // goodbye.
+        // Fails while the data channels are being set up. Then only an RTCP BYE is
+        // queued, and the DTLS goodbye is not sent.
         let _ = self.rtc.close();
         while let Ok(output) = self.rtc.poll_output() {
             match output {
@@ -761,6 +776,17 @@ mod tests {
         for kind in [PermissionDenied, NotConnected, InvalidInput, Other] {
             assert!(fatal_recv_error(kind), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn passing_windows_errors_are_not_fatal() {
+        for code in [10052, 10055] {
+            assert!(!is_fatal(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        // WSAENOTSOCK, which has no kind of its own either.
+        assert!(is_fatal(&io::Error::from_raw_os_error(10038)));
+        assert!(is_fatal(&PermissionDenied.into()));
+        assert!(!is_fatal(&ConnectionReset.into()));
     }
 
     #[test]
