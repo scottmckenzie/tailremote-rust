@@ -140,7 +140,9 @@ mod tests {
         // H.265: VPS (32), SPS (33), PPS (34), IDR (19); type is (byte >> 1) & 0x3f
         assert!(has_parameter_sets(
             H265,
-            &[0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 1, 0x26, 1]
+            &[
+                0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 1, 0x26, 1
+            ]
         ));
         assert!(!has_parameter_sets(
             H265,
