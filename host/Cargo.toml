@@ -17,3 +17,9 @@ if-addrs = "0.16"
 [target.'cfg(not(windows))'.dependencies]
 # The fake video source exists only off Windows, so it never reaches the Windows build.
 net = { path = "../net", features = ["fake"] }
+
+[target.'cfg(not(windows))'.dev-dependencies]
+# The report test plays the browser's part with the viewer from net's tests.
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
+socket2 = "0.6"
+serde_json = "1"

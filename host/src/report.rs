@@ -1,5 +1,5 @@
 //! The one-line summaries, on the console and in the report file.
-use net::{DelayReport, Percentiles};
+use net::{DelayReport, Percentiles, SessionReport};
 use protocol::media::VideoStats;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -44,11 +44,6 @@ pub fn summary(stats: &VideoStats, delay: &DelayReport, elapsed: Duration) -> St
     } else {
         0.0
     };
-    summary_at_rate(stats, delay, fps)
-}
-
-/// Like `summary`, with the frame rate of the last interval.
-pub fn summary_at_rate(stats: &VideoStats, delay: &DelayReport, fps: f64) -> String {
     let name = |s: &str| {
         if s.is_empty() {
             "-".to_owned()
@@ -68,6 +63,34 @@ pub fn summary_at_rate(stats: &VideoStats, delay: &DelayReport, fps: f64) -> Str
         name(&stats.backend),
         name(&stats.capture),
     )
+}
+
+/// The line every 5 s: the session so far, then the last interval apart.
+/// The first figures are the whole session, so the file keeps them if the
+/// program is stopped without a final line.
+pub fn interim_line(id: &str, r: &SessionReport, last: &Recent) -> String {
+    format!(
+        "session {id}: {:.1} s so far, {} frames, {} | last interval: {} frames, {:.1} fps",
+        r.elapsed.as_secs_f64(),
+        r.video.frames_encoded,
+        summary(&r.video, &r.delay, r.elapsed),
+        last.frames,
+        last.fps,
+    )
+}
+
+pub fn final_line(r: &SessionReport) -> String {
+    let mut line = format!(
+        "session {} ended, whole session of {:.1} s, {} frames: {}",
+        r.id,
+        r.elapsed.as_secs_f64(),
+        r.video.frames_encoded,
+        summary(&r.video, &r.delay, r.elapsed)
+    );
+    if !r.video.error.is_empty() {
+        line.push_str(&format!(", error: {}", r.video.error));
+    }
+    line
 }
 
 fn triple(p: &Percentiles) -> String {

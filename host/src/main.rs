@@ -3,22 +3,23 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 mod report;
+mod watch;
 
-use net::{Auth, SessionReport, router, serve};
+use net::{Auth, router, serve};
 use protocol::media::VideoCodec;
-use report::{Mark, ReportFile, recent, summary, summary_at_rate};
+use report::ReportFile;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, TcpListener};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use watch::Watcher;
 use win::policy::CaptureChoice;
 
 const DEFAULT_PORT: u16 = 7445;
 /// How long a connection may sit idle before the host closes it.
 const IDLE: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_secs(1);
-const PRINT_EVERY: Duration = Duration::from_secs(5);
 const USAGE: &str = "Usage:
   tailremote [--port 7445] [--capture auto|wgc|dxgi] [--codec auto|h264|h265]
   tailremote selftest
@@ -195,17 +196,20 @@ fn serve_and_report(
     println!("A link works once. Restarting tailremote gives a new one.");
 
     let router = Arc::new(router(platform, auth));
-    {
+    let server = {
         let router = router.clone();
         let handler = Arc::new(move |r: &net::Request| router.handle(r));
-        if let Err(e) = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("serve".into())
             .spawn(move || serve(listener, IDLE, handler))
         {
-            eprintln!("Cannot start the server: {e}");
-            return ExitCode::FAILURE;
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("Cannot start the server: {e}");
+                return ExitCode::FAILURE;
+            }
         }
-    }
+    };
 
     let mut file = ReportFile::open(started);
     let mut emit = |text: &str| println!("{}", file.line(text));
@@ -215,53 +219,22 @@ fn serve_and_report(
         format!("{capture:?}").to_lowercase(),
         codec.map_or("auto".into(), |c| c.as_str().to_lowercase()),
     ));
-    watch(&router, &mut emit)
-}
-
-/// Prints the running session every 5 s, and each session that ended, once.
-fn watch(router: &net::Router, emit: &mut dyn FnMut(&str)) -> ! {
-    let mut last_print = Instant::now();
-    let mut last_mark: Option<Mark> = None;
+    let mut watcher = Watcher::new(started.elapsed());
     loop {
         std::thread::sleep(POLL);
-        let due = last_print.elapsed() >= PRINT_EVERY;
-        for r in router.reports() {
-            if r.alive {
-                if due {
-                    let now = Mark {
-                        id: r.id.clone(),
-                        frames: r.video.frames_encoded,
-                        elapsed: r.elapsed,
-                    };
-                    let rate = recent(last_mark.as_ref(), &now);
-                    let text = summary_at_rate(&r.video, &r.delay, rate.fps);
-                    emit(&format!(
-                        "session {}: {text}, {} frames since the last line",
-                        r.id, rate.frames
-                    ));
-                    last_mark = Some(now);
-                }
+        if server.is_finished() {
+            let how = if server.join().is_err() {
+                "crashed"
             } else {
-                emit(&final_line(&r));
-                last_mark = last_mark.filter(|m| m.id != r.id);
-            }
+                "stopped"
+            };
+            eprintln!("The server {how}, so no viewer can connect. Restart tailremote.");
+            return ExitCode::FAILURE;
         }
-        if due {
-            last_print = Instant::now();
+        for line in watcher.step(started.elapsed(), &router.reports()) {
+            emit(&line);
         }
     }
-}
-
-fn final_line(r: &SessionReport) -> String {
-    let mut line = format!(
-        "session {} ended, whole session: {}",
-        r.id,
-        summary(&r.video, &r.delay, r.elapsed)
-    );
-    if !r.video.error.is_empty() {
-        line.push_str(&format!(", error: {}", r.video.error));
-    }
-    line
 }
 
 #[cfg(test)]

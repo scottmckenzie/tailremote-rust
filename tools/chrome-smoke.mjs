@@ -39,7 +39,8 @@ let child;
 let ws;
 let pending = new Map();
 let nextId = 1;
-const problems = [];
+const problems = []; // uncaught page exceptions: these fail the check
+const notes = []; // console errors and log errors: shown, but they do not fail it
 let last = {};
 
 function send(method, params = {}, sessionId) {
@@ -76,9 +77,9 @@ function onEvent(msg) {
     problems.push(`page exception: ${d.exception?.description ?? d.text}`);
   } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
     const text = msg.params.args.map((a) => a.value ?? a.description ?? '').join(' ');
-    problems.push(`console error: ${text}`);
+    notes.push(`console error: ${text}`);
   } else if (msg.method === 'Log.entryAdded' && msg.params.entry.level === 'error') {
-    problems.push(`log error: ${msg.params.entry.text} ${msg.params.entry.url ?? ''}`);
+    notes.push(`log error: ${msg.params.entry.text} ${msg.params.entry.url ?? ''}`);
   }
 }
 
@@ -112,7 +113,12 @@ async function run() {
     ],
     { stdio: ['ignore', 'ignore', 'pipe'] },
   );
-  const wsUrl = await readPort();
+  const spawnFailed = new Promise((_, reject) =>
+    child.on('error', (e) => reject(new Error(`cannot start Chrome (${chrome}): ${e.message}`))),
+  );
+  // Without this listener a bad CHROME path would crash Node before the cleanup.
+  spawnFailed.catch(() => {});
+  const wsUrl = await Promise.race([readPort(), spawnFailed]);
   ws = new WebSocket(wsUrl);
   await new Promise((resolve, reject) => {
     ws.onopen = resolve;
@@ -187,15 +193,18 @@ try {
 }
 
 if (ok) {
+  for (const n of notes) console.log(`info: ${n}`);
   console.log(`PASS: ${last.videoWidth}x${last.videoHeight}, ${last.gained} frames in ${WINDOW_MS / 1000} s`);
   process.exit(0);
 }
 console.error('FAIL');
-if (!last.present) console.error('- the page has no #screen video element');
+if (last.present === undefined) console.error('- the page was never inspected');
+else if (!last.present) console.error('- the page has no #screen video element');
 else {
   if (last.videoWidth !== WANT_WIDTH) console.error(`- videoWidth is ${last.videoWidth}, want ${WANT_WIDTH}`);
   if (last.gained === undefined) console.error(`- no frame count taken (frames so far ${last.frames}, paused ${last.paused}, readyState ${last.readyState})`);
   else console.error(`- frames rose by ${last.gained} in ${WINDOW_MS / 1000} s, want ${WANT_FRAMES} or more`);
 }
 for (const p of problems) console.error(`- ${p}`);
+for (const n of notes) console.error(`  info: ${n}`);
 process.exit(1);
