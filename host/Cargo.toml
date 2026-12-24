@@ -12,3 +12,8 @@ path = "src/main.rs"
 protocol = { path = "../protocol" }
 net = { path = "../net" }
 win = { path = "../win" }
+if-addrs = "0.16"
+
+[target.'cfg(not(windows))'.dependencies]
+# The fake video source exists only off Windows, so it never reaches the Windows build.
+net = { path = "../net", features = ["fake"] }

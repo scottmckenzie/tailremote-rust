@@ -52,6 +52,7 @@ pub struct VideoStats {
     pub backend: String,
     pub hardware: bool,
     pub capture: String,
+    pub codec: Option<VideoCodec>,
     pub frames_encoded: u64,
     pub frames_dropped: u64,
     pub width: u32,

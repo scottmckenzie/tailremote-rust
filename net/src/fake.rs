@@ -85,6 +85,7 @@ impl Platform for FakePlatform {
         let stats = Arc::new(Mutex::new(VideoStats {
             backend: "fake".into(),
             capture: "fake".into(),
+            codec: Some(VideoCodec::H264),
             width: WIDTH,
             height: HEIGHT,
             target_bitrate: s.start_bitrate,

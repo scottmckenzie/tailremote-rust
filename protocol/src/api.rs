@@ -462,6 +462,7 @@ mod tests {
             backend: "h264_mf_hw".into(),
             hardware: true,
             capture: "dxgi".into(),
+            codec: Some(VideoCodec::H264),
             frames_encoded: 5_000_000_000,
             frames_dropped: 3,
             width: 1920,
