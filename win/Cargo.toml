@@ -1,0 +1,11 @@
+[package]
+name = "win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+protocol = { path = "../protocol" }
+
+[target.'cfg(windows)'.dependencies]
+windows = "0.62"

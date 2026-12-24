@@ -1,0 +1,8 @@
+TailRemote (Rust rewrite of the Windows host)
+
+This program is based on TailRemote by LewisOrton
+(https://github.com/LewisOrton/tailremote), commit f35f252.
+The browser client in web/ is copied unchanged from that commit.
+
+TailRemote is licensed under the GNU Affero General Public License v3.0
+(AGPL-3.0); this work is released under the same licence. See LICENSE.
