@@ -23,8 +23,8 @@ use str0m::media::{MediaKind, Mid};
 use str0m::rtp::Extension;
 use str0m::{Candidate, Rtc};
 
-/// What the bandwidth estimate starts from.
-const FIRST_ESTIMATE: Bitrate = Bitrate::mbps(20);
+/// What the bandwidth estimate starts from, in bits per second.
+pub const FIRST_ESTIMATE_BPS: u64 = 20_000_000;
 /// How long the text sent by `close` gets to arrive.
 const CLOSE_WAIT: Duration = Duration::from_millis(40);
 
@@ -53,7 +53,7 @@ pub fn start(
         .enable_h264(true)
         .enable_h265(true)
         .set_extension(5, Extension::PlayoutDelay)
-        .enable_bwe(Some(FIRST_ESTIMATE))
+        .enable_bwe(Some(Bitrate::bps(FIRST_ESTIMATE_BPS)))
         .set_bwe_smoothing(false)
         .set_send_buffer_video(4000)
         .build(Instant::now());
@@ -167,6 +167,12 @@ impl SessionHandle {
         stats
     }
 
+    /// Time since the video started: zero before that, and fixed once the
+    /// session has ended.
+    pub fn video_elapsed(&self) -> Duration {
+        lock(&self.shared.clock).elapsed()
+    }
+
     pub fn delay(&self) -> DelayReport {
         lock(&self.shared.delays).report()
     }
@@ -187,6 +193,7 @@ impl SessionHandle {
             .unwrap_or_else(PoisonError::into_inner);
         // A platform call can hold up the thread. It still ends once that returns.
         *ended = true;
+        lock(&self.shared.clock).stop();
     }
 
     /// Makes sends behave as if the socket were full.
@@ -218,6 +225,33 @@ struct Shared {
     delays: Mutex<Delays>,
     ended: Mutex<bool>,
     ended_changed: Condvar,
+    clock: Mutex<Clock>,
+}
+
+/// When the video started and when the session ended.
+#[derive(Default)]
+struct Clock {
+    started: Option<Instant>,
+    stopped: Option<Instant>,
+}
+
+impl Clock {
+    fn elapsed(&self) -> Duration {
+        let Some(started) = self.started else {
+            return Duration::ZERO;
+        };
+        self.stopped
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(started)
+    }
+
+    fn start(&mut self) {
+        self.started.get_or_insert_with(Instant::now);
+    }
+
+    fn stop(&mut self) {
+        self.stopped.get_or_insert_with(Instant::now);
+    }
 }
 
 #[derive(Default)]
@@ -259,6 +293,7 @@ impl Shared {
 
     fn end(&self) {
         *lock(&self.ended) = true;
+        lock(&self.clock).stop();
         self.ended_changed.notify_all();
     }
 }

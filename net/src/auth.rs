@@ -20,7 +20,7 @@ impl fmt::Debug for Auth {
     }
 }
 
-fn random_hex() -> io::Result<String> {
+pub(crate) fn random_hex() -> io::Result<String> {
     let mut b = [0u8; 16];
     getrandom::fill(&mut b).map_err(io::Error::other)?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())

@@ -1,7 +1,7 @@
 //! The session thread. It owns the socket and all of the WebRTC state.
 use super::bitrate::{encoder_bitrate, worth_changing};
 use super::rtp::{PayloadTypes, RtpClock, last_packet_timestamp};
-use super::{CLOSE_WAIT, FIRST_ESTIMATE, Shared, lock};
+use super::{CLOSE_WAIT, FIRST_ESTIMATE_BPS, Shared, lock};
 use mio::net::UdpSocket;
 use mio::{Events, Interest, Poll, Token, Waker};
 use protocol::api::StreamUpdate;
@@ -307,7 +307,7 @@ impl Session {
             input: Some(p.input),
             text_channel: None,
             closing: None,
-            estimate_bps: FIRST_ESTIMATE.as_u64(),
+            estimate_bps: FIRST_ESTIMATE_BPS,
             max_bitrate: p.max_bitrate,
             cap_changed: false,
             bitrate: 0,
@@ -676,6 +676,7 @@ impl Session {
             .start_video(settings, sink)
             .map_err(End::Failed)?;
         lock(&self.shared.video).stream = Some(stream);
+        lock(&self.shared.clock).start();
         self.adjust_bitrate(false);
         // Starting an encoder can take long, and nothing was read meanwhile.
         self.last_heard = Instant::now();

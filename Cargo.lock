@@ -743,6 +743,7 @@ dependencies = [
  "httparse",
  "mio",
  "protocol",
+ "serde_json",
  "socket2",
  "str0m",
  "subtle",

@@ -1,4 +1,7 @@
 //! Runs real sessions against a second `str0m` peer over loopback sockets.
+mod common;
+
+use common::{MS, Viewer};
 use net::FakePlatform;
 use net::rtc::{SessionConfig, SessionHandle, start};
 use protocol::api::StreamUpdate;
@@ -7,204 +10,13 @@ use protocol::media::{
     DisplayInfo, EncodedFrame, FrameSink, InputSink, Platform, StreamSettings, VideoCodec,
     VideoStats, VideoStream, has_parameter_sets,
 };
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use str0m::change::{SdpAnswer, SdpPendingOffer};
-use str0m::channel::{ChannelConfig, ChannelId, Reliability};
-use str0m::media::{Direction, KeyframeRequestKind, MediaData, MediaKind, MediaTime, Mid};
-use str0m::net::{Protocol, Receive};
-use str0m::rtp::Extension;
-use str0m::{Candidate, Event, Input, Output, Rtc, RtcError};
+use str0m::media::{KeyframeRequestKind, MediaTime};
 
 static VIDEO: &[u8] = include_bytes!("../testdata/fake.h264");
-
-const MS: Duration = Duration::from_millis(1);
-
-// ---- The viewer: what the browser does, as far as the host can tell.
-
-struct Viewer {
-    rtc: Rtc,
-    socket: UdpSocket,
-    pending: Option<SdpPendingOffer>,
-    video: Mid,
-    audio: Mid,
-    input: ChannelId,
-    mouse: ChannelId,
-    open: Vec<ChannelId>,
-    frames: Vec<MediaData>,
-    audio_packets: usize,
-    texts: Vec<String>,
-    largest_datagram: usize,
-    /// Where the host is.
-    host: Option<SocketAddr>,
-    host_hung_up: bool,
-    /// Answers connection checks, but never gets as far as encryption.
-    only_checks: bool,
-    last_check: Vec<u8>,
-}
-
-impl Viewer {
-    fn new(codecs: &[VideoCodec]) -> (Viewer, String) {
-        Viewer::with_media(codecs, true)
-    }
-
-    fn with_media(codecs: &[VideoCodec], want_video: bool) -> (Viewer, String) {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        // Bandwidth probes can exceed the default buffer when the machine is busy.
-        socket2::SockRef::from(&socket)
-            .set_recv_buffer_size(1 << 20)
-            .unwrap();
-        let mut rtc = Rtc::builder()
-            .clear_codecs()
-            .enable_opus(true, false)
-            .enable_vp8(true)
-            .enable_h264(codecs.contains(&VideoCodec::H264))
-            .enable_h265(codecs.contains(&VideoCodec::H265))
-            .set_extension(5, Extension::PlayoutDelay)
-            .build(Instant::now());
-        let candidate = Candidate::host(socket.local_addr().unwrap(), "udp").unwrap();
-        rtc.add_local_candidate(candidate);
-        let mut change = rtc.sdp_api();
-        let audio = change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
-        let video = if want_video {
-            change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None)
-        } else {
-            audio
-        };
-        let input = change.add_channel("input".into());
-        let mouse = change.add_channel_with_config(ChannelConfig {
-            label: "mouse".into(),
-            ordered: false,
-            reliability: Reliability::MaxRetransmits { retransmits: 0 },
-            ..Default::default()
-        });
-        let (offer, pending) = change.apply().unwrap();
-        let viewer = Viewer {
-            rtc,
-            socket,
-            pending: Some(pending),
-            video,
-            audio,
-            input,
-            mouse,
-            open: vec![],
-            frames: vec![],
-            audio_packets: 0,
-            texts: vec![],
-            largest_datagram: 0,
-            host: None,
-            host_hung_up: false,
-            only_checks: false,
-            last_check: vec![],
-        };
-        (viewer, offer.to_sdp_string())
-    }
-
-    fn accept(&mut self, answer: &str) {
-        let answer = SdpAnswer::from_sdp_string(answer).unwrap();
-        let pending = self.pending.take().unwrap();
-        self.rtc.sdp_api().accept_answer(pending, answer).unwrap();
-    }
-
-    /// Runs until `done` holds, or gives up after `limit` and returns false.
-    fn run_until(&mut self, limit: Duration, mut done: impl FnMut(&Viewer) -> bool) -> bool {
-        let end = Instant::now() + limit;
-        let mut buf = [0; 2048];
-        loop {
-            let due = self.drain();
-            if done(self) {
-                return true;
-            }
-            let now = Instant::now();
-            if now >= end {
-                return false;
-            }
-            // `done` may look at the host, so wake up often even if nothing arrives.
-            let wait = due.min(end).min(now + 5 * MS).max(now + MS / 10) - now;
-            self.socket.set_read_timeout(Some(wait)).unwrap();
-            let received = self.socket.recv_from(&mut buf);
-            let now = Instant::now();
-            match received {
-                Ok((n, source)) => {
-                    self.largest_datagram = self.largest_datagram.max(n);
-                    let destination = self.socket.local_addr().unwrap();
-                    let r = Receive::new(Protocol::Udp, source, destination, &buf[..n]).unwrap();
-                    self.rtc.handle_input(Input::Receive(now, r)).unwrap();
-                }
-                Err(_) => self.rtc.handle_input(Input::Timeout(now)).unwrap(),
-            }
-        }
-    }
-
-    fn run_for(&mut self, time: Duration) {
-        self.run_until(time, |_| false);
-    }
-
-    fn drain(&mut self) -> Instant {
-        loop {
-            let output = match self.rtc.poll_output() {
-                // How `str0m` reports a host that hangs up before the data
-                // channels are ready.
-                Err(RtcError::Sctp(_)) => return Instant::now(),
-                output => output.unwrap(),
-            };
-            match output {
-                Output::Timeout(t) => return t,
-                Output::Transmit(t) => {
-                    self.host = Some(t.destination);
-                    // Encryption starts with a 20 or more.
-                    let check = t.contents[0] < 2;
-                    if check {
-                        self.last_check = t.contents.to_vec();
-                    }
-                    if check || !self.only_checks {
-                        // A host that has gone away is not the viewer's problem.
-                        let _ = self.socket.send_to(&t.contents, t.destination);
-                    }
-                }
-                Output::Event(Event::Closed) => self.host_hung_up = true,
-                Output::Event(Event::MediaData(m)) if m.mid == self.video => self.frames.push(m),
-                Output::Event(Event::MediaData(_)) => self.audio_packets += 1,
-                Output::Event(Event::ChannelOpen(id, _)) => self.open.push(id),
-                Output::Event(Event::ChannelData(d)) if !d.binary => {
-                    assert_eq!(d.id, self.input);
-                    self.texts.push(String::from_utf8(d.data).unwrap());
-                }
-                Output::Event(_) => {}
-            }
-        }
-    }
-
-    fn send(&mut self, channel: ChannelId, binary: bool, data: &[u8]) {
-        let mut channel = self.rtc.channel(channel).expect("channel is open");
-        assert!(channel.write(binary, data).unwrap());
-        self.drain();
-    }
-
-    /// Runs until both channels are open and some video has arrived.
-    fn settle(&mut self) {
-        let ready = self.run_until(3000 * MS, |v| v.open.len() == 2 && !v.frames.is_empty());
-        assert!(ready, "no video within 3 s");
-    }
-
-    /// Runs until the last frame is about 10 after a keyframe, so that the next
-    /// one in the video is still 800 ms away.
-    fn settle_after_keyframe(&mut self) {
-        self.settle();
-        let ok = self.run_until(2500 * MS, |v| {
-            let last_key = v.frames.iter().rposition(|f| f.is_keyframe());
-            last_key.is_some_and(|i| (10..=20).contains(&(v.frames.len() - i)))
-        });
-        assert!(ok, "no quiet spot after a keyframe");
-    }
-
-    fn keyframe_within(&mut self, limit: Duration) -> bool {
-        let seen = self.frames.len();
-        self.run_until(limit, |v| v.frames[seen..].iter().any(|f| f.is_keyframe()))
-    }
-}
 
 // ---- Platforms
 
@@ -978,6 +790,30 @@ fn panic_releases_input() {
     sink.frame(frame(VideoCodec::H264, picture(100), Instant::now()));
     assert!(wait_for(1000 * MS, || sink.backlog() == 0));
     session.close(Some("session-replaced"));
+}
+
+#[test]
+fn video_time_runs_from_the_first_frame_until_the_end() {
+    let (session, mut viewer) = connect(Arc::new(FakePlatform::new(VIDEO, 60)));
+    assert_eq!(session.video_elapsed(), Duration::ZERO);
+    viewer.settle();
+    let first = session.video_elapsed();
+    assert!(first > Duration::ZERO);
+    viewer.run_for(200 * MS);
+    let later = session.video_elapsed();
+    assert!(later >= first + 150 * MS, "{first:?} then {later:?}");
+    session.close(None);
+    let stopped = session.video_elapsed();
+    assert!(stopped >= later);
+    std::thread::sleep(100 * MS);
+    assert_eq!(session.video_elapsed(), stopped);
+}
+
+#[test]
+fn video_time_is_zero_when_the_video_never_started() {
+    let (session, _viewer) = connect(Arc::new(FakePlatform::new(VIDEO, 60)));
+    session.close(None);
+    assert_eq!(session.video_elapsed(), Duration::ZERO);
 }
 
 #[test]

@@ -11,6 +11,7 @@ fake = []
 [dependencies]
 protocol = { path = "../protocol" }
 httparse = "1"
+serde_json = "1"
 getrandom = "0.4"
 subtle = "2"
 mio = { version = "1", features = ["os-poll", "net"] }
@@ -30,4 +31,8 @@ flate2 = "1"
 
 [[test]]
 name = "session"
+required-features = ["fake"]
+
+[[test]]
+name = "routes"
 required-features = ["fake"]
