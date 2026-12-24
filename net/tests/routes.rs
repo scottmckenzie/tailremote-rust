@@ -904,6 +904,40 @@ fn stats_do_not_wait_for_an_offer_being_set_up() {
     });
 }
 
+#[test]
+fn an_offer_racing_a_delete_leaves_the_new_session_and_one_report() {
+    let probe = Probe::new(vec![VideoCodec::H264]);
+    let rig = rig_with(probe.clone());
+    let cookie = rig.login();
+    let (_old_viewer, old) = rig.open(&cookie, "a");
+    let (mut viewer, sdp) = Viewer::new(&[VideoCodec::H264]);
+
+    // The offer is held inside `rtc::start` while the old session is deleted.
+    probe.shut.store(true, Ordering::SeqCst);
+    let answer = std::thread::scope(|s| {
+        let offer = s.spawn(|| rig.call("POST", "/api/offer", &cookie, Rig::offer_body(&sdp, "b")));
+        assert!(wait_until(|| probe.waiting.load(Ordering::SeqCst)));
+        let r = rig.session(&cookie, "DELETE", &old, "", Value::Null);
+        assert_eq!(r.status, 200);
+        probe.shut.store(false, Ordering::SeqCst);
+        offer.join().unwrap()
+    });
+    assert_eq!(answer.status, 200, "{}", text(&answer));
+    let new = json_of(&answer)["sessionID"].as_str().unwrap().to_owned();
+    viewer.accept(json_of(&answer)["sdp"].as_str().unwrap());
+    viewer.settle();
+
+    assert_closed(&rig.stats(&cookie, &old));
+    assert_eq!(rig.stats(&cookie, &new).status, 200);
+    let reports = rig.router.reports();
+    assert_eq!(reports.len(), 2);
+    assert!(!find(&reports, &old)[0].alive && find(&reports, &old).len() == 1);
+    assert!(find(&reports, &new)[0].alive && find(&reports, &new).len() == 1);
+    let later = rig.router.reports();
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].id, new);
+}
+
 // ---- Through a real socket
 
 fn http(
@@ -1006,4 +1040,90 @@ fn a_viewer_connects_through_the_http_server() {
     let (status, _, _) = http(addr, "DELETE", &target, Some(&cookie), "");
     assert_eq!(status, 200);
     assert!(viewer.run_until(2000 * MS, |v| v.host_hung_up));
+}
+
+// ---- Exactly-once reports
+
+/// Counts how often each session was reported as ended.
+fn count_ended(counts: &mut std::collections::HashMap<String, usize>, reports: Vec<SessionReport>) {
+    for r in reports.into_iter().filter(|r| !r.alive) {
+        *counts.entry(r.id).or_default() += 1;
+    }
+}
+
+/// `reports` runs without pause while sessions are replaced and deleted. How
+/// the threads interleave is up to the scheduler, so this runs many rounds.
+#[test]
+fn reports_racing_replace_and_delete_report_each_ended_session_once() {
+    let rig = rig();
+    let cookie = rig.login();
+    let rounds = 150;
+    let stop = AtomicBool::new(false);
+    let mut counts = std::collections::HashMap::new();
+    let mut made = Vec::new();
+    std::thread::scope(|s| {
+        let collector = s.spawn(|| {
+            let mut counts = std::collections::HashMap::new();
+            while !stop.load(Ordering::SeqCst) {
+                count_ended(&mut counts, rig.router.reports());
+            }
+            counts
+        });
+        for i in 0..rounds {
+            // Another client each time, so the old session is told and closed.
+            let (_viewer, id, r) = rig.connect(&cookie, &format!("c{i}"));
+            assert_eq!(r.status, 200, "{}", text(&r));
+            made.push(id.clone());
+            if i % 3 == 0 {
+                rig.session(&cookie, "DELETE", &id, "", Value::Null);
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        counts = collector.join().unwrap();
+    });
+    count_ended(&mut counts, rig.router.reports());
+    // The last one is still running; every other one was reported exactly once.
+    let running = made.last().unwrap();
+    for id in &made {
+        let expected = usize::from(id != running);
+        assert_eq!(counts.get(id).copied().unwrap_or(0), expected, "{id}");
+    }
+}
+
+/// A session that died by itself is replaced while `reports` runs.
+#[test]
+fn a_session_that_died_by_itself_is_reported_once_even_if_replaced_at_once() {
+    let rig = rig();
+    let cookie = rig.login();
+    let rounds = 25;
+    let stop = AtomicBool::new(false);
+    let mut counts = std::collections::HashMap::new();
+    let mut made = Vec::new();
+    std::thread::scope(|s| {
+        let collector = s.spawn(|| {
+            let mut counts = std::collections::HashMap::new();
+            while !stop.load(Ordering::SeqCst) {
+                count_ended(&mut counts, rig.router.reports());
+            }
+            counts
+        });
+        for i in 0..rounds {
+            let (mut viewer, id) = rig.open(&cookie, &format!("c{i}"));
+            made.push(id.clone());
+            // Hang up, and offer again before anyone has looked at the session.
+            viewer.settle();
+            viewer.rtc.close().unwrap();
+            viewer.drain();
+            let (_next, next) = rig.open(&cookie, &format!("c{i}-next"));
+            made.push(next);
+        }
+        stop.store(true, Ordering::SeqCst);
+        counts = collector.join().unwrap();
+    });
+    count_ended(&mut counts, rig.router.reports());
+    let running = made.last().unwrap();
+    for id in &made {
+        let expected = usize::from(id != running);
+        assert_eq!(counts.get(id).copied().unwrap_or(0), expected, "{id}");
+    }
 }

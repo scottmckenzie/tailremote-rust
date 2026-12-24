@@ -103,18 +103,23 @@ impl Router {
         };
         if let Some(handle) = current {
             let r = report(&handle);
-            if !r.alive {
-                // Reported as ended now, so it must not be reported again.
+            if r.alive {
+                out.push(r);
+            } else {
+                // Whoever takes a session out of `current` files its ended report, so
+                // that it is filed once. If a delete or an offer took it first, they do.
                 let mut state = lock(&self.state);
                 if state
                     .current
                     .as_ref()
                     .is_some_and(|l| l.handle.id() == r.id)
                 {
-                    state.current = None;
+                    let live = state.current.take();
+                    drop(state);
+                    drop(live);
+                    out.push(r);
                 }
             }
-            out.push(r);
         }
         out
     }
