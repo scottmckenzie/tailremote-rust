@@ -1,0 +1,9 @@
+#!/bin/sh
+# Chrome for tools/chrome-smoke.mjs, in a throwaway rootless podman container.
+# Build once: podman build -t localhost/tailremote-chrome tools/chrome-container
+# Use:        CHROME=tools/chrome-container/chrome CHROME_NO_SANDBOX=1 node tools/chrome-smoke.mjs '<link>'
+# Each link works for one browser only, so restart the host before every run.
+# Host networking, so that DevTools and the PC's LAN address are reachable as usual. Chrome's own
+# sandbox cannot start inside the container, which is why the container drops all privileges.
+exec podman run --rm --init --network host --shm-size 1g --cap-drop all \
+  --security-opt no-new-privileges --name "tailremote-chrome-$$" localhost/tailremote-chrome "$@"

@@ -1,0 +1,8 @@
+FROM docker.io/library/debian:stable-slim
+ADD https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb /tmp/chrome.deb
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends /tmp/chrome.deb fonts-liberation \
+ && rm -rf /tmp/chrome.deb /var/lib/apt/lists/* \
+ && useradd --create-home viewer
+USER viewer
+ENTRYPOINT ["google-chrome-stable"]
