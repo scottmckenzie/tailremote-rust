@@ -224,14 +224,8 @@ impl SampleClock {
 /// The parameter sets in an Annex B stream, each behind a four-byte start code. A set at the
 /// very end is left out because the data may be cut short there.
 pub fn parameter_sets(codec: VideoCodec, annex_b: &[u8]) -> Vec<u8> {
-    let starts: Vec<usize> = annex_b
-        .windows(3)
-        .enumerate()
-        .filter(|(_, w)| *w == [0, 0, 1])
-        .map(|(i, _)| i)
-        .collect();
     let mut sets = Vec::new();
-    for pair in starts.windows(2) {
+    for pair in start_codes(annex_b).windows(2) {
         let mut unit = &annex_b[pair[0] + 3..pair[1]];
         // Zeros in front of a start code belong to it, not to the unit.
         while let [rest @ .., 0] = unit {
@@ -247,6 +241,60 @@ pub fn parameter_sets(codec: VideoCodec, annex_b: &[u8]) -> Vec<u8> {
         }
     }
     sets
+}
+
+/// Where the start codes of an Annex B stream are.
+fn start_codes(annex_b: &[u8]) -> Vec<usize> {
+    annex_b
+        .windows(3)
+        .enumerate()
+        .filter(|(_, w)| *w == [0, 0, 1])
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// How many bytes of a frame are filler, which some encoders add to hold a constant bitrate.
+pub fn filler(codec: VideoCodec, annex_b: &[u8]) -> usize {
+    let starts = start_codes(annex_b);
+    let ends = starts.iter().copied().skip(1).chain([annex_b.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .filter(|(start, _)| {
+            annex_b.get(*start + 3).is_some_and(|b| match codec {
+                VideoCodec::H264 => b & 0x1f == 12,
+                VideoCodec::H265 => (b >> 1) & 0x3f == 38,
+            })
+        })
+        .map(|(start, end)| end - start)
+        .sum()
+}
+
+/// Whether the frames are large enough to hold the pattern's noise. Copying a texture reports no
+/// errors, and an encoder that gets empty pictures still delivers perfect frames, only tiny ones.
+/// Per frame and not per second, because a slow encoder is no broken one. `bytes` is without
+/// filler.
+pub fn enough_bits(bytes: usize, frames: usize, bitrate: u32, fps: u32) -> Result<(), String> {
+    let budget = u64::from(bitrate) / u64::from(fps.max(1));
+    let found = bytes as u64 * 8 / frames.max(1) as u64;
+    if found >= budget / 4 {
+        return Ok(());
+    }
+    Err(format!(
+        "only {} kbit per frame where {} kbit were allowed, so the encoder probably got empty pictures",
+        found / 1000,
+        budget / 1000
+    ))
+}
+
+/// Cuts everything up to the last backslash from every line. The shader compiler puts the
+/// current folder in front of file names, and that can contain the user's name.
+pub fn without_paths(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.rsplit('\\').next().unwrap_or(line))
+        .collect();
+    lines.join("\n")
 }
 
 /// One encoder output in the self-test.
@@ -291,15 +339,22 @@ pub fn check_outputs(submitted: usize, keys: &[usize], outputs: &[Output]) -> Re
 #[derive(Clone, Debug)]
 pub struct Encoding {
     pub name: String,
-    /// It passed the way the program uses it.
-    pub allocator: bool,
-    /// It passed with a new texture for every frame. Only tried when the other way failed.
+    /// The frame rate the program would use.
+    pub wanted_fps: u32,
+    /// The first way that worked. The program's own way is tried first.
+    pub works: Option<Works>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Works {
+    pub fps: u32,
+    /// With a new texture for every frame, because the allocator's failed.
     pub fresh: bool,
 }
 
 /// The self-test's result and its last line.
 pub fn closing_line(captured: bool, encoders: &[Encoding]) -> (bool, String) {
-    let encoded = encoders.iter().any(|e| e.allocator || e.fresh);
+    let encoded = encoders.iter().any(|e| e.works.is_some());
     let passed = captured && encoded;
     let some = |any: bool| if any { "at least one" } else { "no" };
     let mut line = format!(
@@ -308,11 +363,20 @@ pub fn closing_line(captured: bool, encoders: &[Encoding]) -> (bool, String) {
         some(captured),
         some(encoded),
     );
-    for e in encoders.iter().filter(|e| e.fresh && !e.allocator) {
-        line += &format!(
-            "; the allocator failed for {}, which only works with fresh textures",
-            e.name
-        );
+    for e in encoders {
+        let Some(works) = e.works else { continue };
+        if works.fresh {
+            line += &format!(
+                "; the allocator failed for {}, which only works with fresh textures",
+                e.name
+            );
+        }
+        if works.fps < e.wanted_fps {
+            line += &format!(
+                "; {} works at {} frames per second but not at {}",
+                e.name, works.fps, e.wanted_fps
+            );
+        }
     }
     (passed, line)
 }
@@ -343,8 +407,13 @@ pub struct Pattern {
 }
 
 impl Pattern {
-    /// How far the strip's start moves through the noise, in pixels.
-    const SPARE: usize = 16 * 1024;
+    /// So many frames in a row share no noise. With less, an encoder that keeps older frames or
+    /// looks far for movement copies the noise instead of coding it, and its frames get as small
+    /// as those of empty pictures.
+    const STRIPS: usize = 6;
+    /// Noise costs 5 bits per pixel and more even in a driver that limits its quality, so this is
+    /// twice what `enough_bits` asks for at 24 frames per second and 40 Mbit/s.
+    const NOISE_PIXELS: usize = 160_000;
 
     pub fn new(width: u32, height: u32) -> Self {
         let (width, height) = (width as usize, height as usize);
@@ -353,7 +422,7 @@ impl Pattern {
             height,
             noise: Vec::new(),
         };
-        let pixels = p.strip_rows().1 as usize * width + Self::SPARE;
+        let pixels = p.strip_rows().1 as usize * width * Self::STRIPS;
         let mut x = 0x9E37_79B9_u32;
         p.noise = (0..pixels)
             .flat_map(|_| {
@@ -383,17 +452,18 @@ impl Pattern {
         ((x & !1) as u32, ((self.height / 4) & !1) as u32)
     }
 
-    /// First row and number of rows of the strip.
+    /// First row and number of rows of the strip: an eighth of the picture, more on small ones,
+    /// but never more than half because the bars are measured in the upper half.
     pub fn strip_rows(&self) -> (u32, u32) {
-        let top = (self.height - self.height / 8) & !1;
+        let rows = (self.height / 8).max(Self::NOISE_PIXELS.div_ceil(self.width));
+        let top = (self.height - rows.min(self.height / 2)).next_multiple_of(2);
         (top as u32, (self.height - top) as u32)
     }
 
     /// The strip's pixels for one frame.
     pub fn strip(&self, frame: usize) -> &[u8] {
-        // Further than an encoder looks for movement, so it cannot reuse the last frame.
-        let from = frame * 977 % Self::SPARE * 4;
-        &self.noise[from..][..self.strip_rows().1 as usize * self.width * 4]
+        let bytes = self.strip_rows().1 as usize * self.width * 4;
+        &self.noise[frame % Self::STRIPS * bytes..][..bytes]
     }
 }
 
@@ -633,42 +703,124 @@ mod tests {
     }
 
     #[test]
-    fn closing_line_counts_fresh_textures_and_blames_the_allocator() {
-        let encoder = |name: &str, allocator, fresh| Encoding {
+    fn closing_line_says_what_does_not_work() {
+        let encoder = |name: &str, works| Encoding {
             name: name.into(),
-            allocator,
-            fresh,
+            wanted_fps: 120,
+            works,
         };
-        let good = encoder("H264 on DISPLAY1", true, false);
-        let fresh_only = encoder("H265 on DISPLAY1", false, true);
-        let bad = encoder("H265 on DISPLAY2", false, false);
+        let works = |fps, fresh| Some(Works { fps, fresh });
+        let good = encoder("H264 on DISPLAY1", works(120, false));
+        let fresh_only = encoder("H265 on DISPLAY1", works(120, true));
+        let slow_only = encoder("H264 on DISPLAY2", works(60, false));
+        let bad = encoder("H265 on DISPLAY2", None);
 
-        let (passed, line) = closing_line(true, std::slice::from_ref(&good));
-        assert!(passed);
-        assert_eq!(
-            line,
-            "PASS: at least one capture method and at least one hardware encoder work"
+        let both = "PASS: at least one capture method and at least one hardware encoder work";
+        let says = |captured, encoders: &[&Encoding], passed: bool, text: &str| {
+            let encoders: Vec<Encoding> = encoders.iter().map(|e| (*e).clone()).collect();
+            assert_eq!(
+                closing_line(captured, &encoders),
+                (passed, text.to_string())
+            );
+        };
+        says(true, &[&good], true, both);
+        says(
+            true,
+            &[&fresh_only, &good, &bad],
+            true,
+            &format!(
+                "{both}; the allocator failed for H265 on DISPLAY1, which only works with fresh textures"
+            ),
         );
-        let (passed, line) = closing_line(true, &[fresh_only, good.clone(), bad.clone()]);
-        assert!(passed);
-        assert_eq!(
-            line,
-            "PASS: at least one capture method and at least one hardware encoder work; \
-             the allocator failed for H265 on DISPLAY1, which only works with fresh textures"
+        says(
+            true,
+            &[&slow_only],
+            true,
+            &format!("{both}; H264 on DISPLAY2 works at 60 frames per second but not at 120"),
         );
-        let (passed, line) = closing_line(true, &[bad]);
-        assert!(!passed);
-        assert_eq!(
-            line,
-            "FAIL: at least one capture method and no hardware encoder work"
+        let no_encoder = "FAIL: at least one capture method and no hardware encoder work";
+        says(true, &[&bad], false, no_encoder);
+        says(true, &[], false, no_encoder);
+        says(
+            false,
+            &[&good],
+            false,
+            "FAIL: no capture method and at least one hardware encoder work",
         );
-        let (passed, line) = closing_line(false, &[good]);
-        assert!(!passed);
+    }
+
+    #[test]
+    fn paths_are_cut_from_every_line() {
+        // What the shader compiler says about a source that has a bare name.
+        let compiler = "C:\\Users\\Some One\\Desktop\\nv12.hlsl(3,4): warning X1: a\r\n\
+                        C:\\Users\\Some One\\Desktop\\nv12.hlsl(5,6): error X2: b\n";
         assert_eq!(
-            line,
-            "FAIL: no capture method and at least one hardware encoder work"
+            without_paths(compiler),
+            "nv12.hlsl(3,4): warning X1: a\nnv12.hlsl(5,6): error X2: b"
         );
-        assert!(!closing_line(true, &[]).0);
+        assert_eq!(without_paths("nothing to cut: 1/2"), "nothing to cut: 1/2");
+        assert_eq!(without_paths("first\nsecond"), "first\nsecond");
+        assert_eq!(without_paths(""), "");
+        // A backslash in the message itself costs some of the message, but the path goes.
+        assert_eq!(
+            without_paths("C:\\Users\\Some One\\nv12.hlsl(1,1): error X3: bad '\\' in line"),
+            "' in line"
+        );
+    }
+
+    #[test]
+    fn empty_pictures_show_in_the_bits_per_frame() {
+        // 40 Mbit/s at 100 frames per second is 50,000 bytes per frame.
+        let check = |bytes| enough_bits(bytes, 240, 40_000_000, 100);
+        assert_eq!(check(240 * 50_000), Ok(()));
+        assert_eq!(check(240 * 12_500), Ok(()));
+        let e = check(240 * 12_499).unwrap_err();
+        assert!(e.contains("empty pictures"), "{e}");
+        assert!(e.contains("99 kbit") && e.contains("400 kbit"), "{e}");
+        assert!(check(0).is_err());
+        assert!(enough_bits(0, 0, 40_000_000, 100).is_err());
+    }
+
+    #[test]
+    fn filler_is_told_from_picture_data() {
+        // A slice, then a unit of filler: type 12 in H.264, 38 in H.265.
+        let h264 = [0, 0, 0, 1, 0x41, 7, 7, 7, 0, 0, 1, 12, 255, 255, 0x80];
+        assert_eq!(filler(VideoCodec::H264, &h264), 7);
+        assert_eq!(filler(VideoCodec::H265, &h264), 0);
+        let h265 = [0, 0, 1, 38 << 1, 1, 255, 255, 0x80, 0, 0, 1, 2, 1, 7];
+        assert_eq!(filler(VideoCodec::H265, &h265), 8);
+        assert_eq!(filler(VideoCodec::H264, &[]), 0);
+    }
+
+    #[test]
+    fn noise_is_new_and_enough_at_every_size() {
+        let sizes = [
+            (640, 480),
+            (960, 540),
+            (976, 548),
+            (1280, 720),
+            (1366, 768),
+            (1080, 1920),
+            (2560, 1440),
+            (3840, 2160),
+        ];
+        for (w, h) in sizes {
+            let p = Pattern::new(w, h);
+            let (top, rows) = p.strip_rows();
+            assert!(rows * w >= 150_000, "{w}x{h}: only {} pixels", rows * w);
+            assert_eq!((top % 2, top + rows), (0, h));
+            for bar in 0..BARS.len() {
+                assert!(p.bar_centre(bar).1 + 16 < top, "{w}x{h}: noise over a bar");
+            }
+            // Nothing of a frame is in the five before it, wherever an encoder looks.
+            for frame in 5..14 {
+                let range = |f| p.strip(f).as_ptr_range();
+                let new = range(frame);
+                for old in (frame - 5..frame).map(range) {
+                    assert!(new.end <= old.start || old.end <= new.start, "{w}x{h}");
+                }
+            }
+        }
     }
 
     #[test]

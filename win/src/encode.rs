@@ -68,16 +68,15 @@ pub(crate) struct Trial {
     /// A new input texture for every frame instead of the allocator's. Slow, but nothing can go
     /// wrong with using a texture again.
     pub fresh_textures: bool,
-    /// Half a second of buffer in bytes, the unit Microsoft documents, instead of in bits.
+    /// The buffer size of a hardware encoder in bytes instead of in bits.
     pub buffer_in_bytes: bool,
 }
 
-impl Trial {
-    /// The number the encoder is given as its buffer size: half a second either way.
-    pub fn buffer_size(self, bitrate: u32) -> u32 {
-        let size = bitrate / if self.buffer_in_bytes { 16 } else { 2 };
-        size.max(1)
-    }
+/// Half a second of video, as the number an encoder is given for its buffer size. Upstream gives
+/// hardware encoders bits. Microsoft's page for its own H.264 encoder says bytes; what drivers
+/// make of it is for the self-test to show.
+pub(crate) fn buffer_size(bitrate: u32, in_bytes: bool) -> u32 {
+    (bitrate / if in_bytes { 16 } else { 2 }).max(1)
 }
 
 pub struct Encoder {
@@ -129,6 +128,9 @@ impl Encoder {
             Ok(output) => output,
             Err(e) => {
                 let mut error = format!("{name}: {e}");
+                if !transform.profile.is_empty() {
+                    error += &format!("; profile: {}", transform.profile);
+                }
                 // Often the reason why a later step failed.
                 for refusal in transform.refused() {
                     error += &format!("; refused setting: {refusal}");
@@ -273,8 +275,13 @@ impl Encoder {
         self.shared().transform.refused()
     }
 
+    /// Which profile the encoder accepted and why it refused others, for the self-test.
+    pub(crate) fn profile(&self) -> &str {
+        &self.shared().transform.profile
+    }
+
     /// The buffer size the driver says it uses, for the self-test.
-    pub(crate) fn buffer_size(&self) -> Result<u32, String> {
+    pub(crate) fn reported_buffer_size(&self) -> Result<u32, String> {
         let _turn = self.shared().working_turn()?;
         let settings = self.shared().transform.settings.as_ref();
         let settings = settings.ok_or("the encoder has no settings")?;
@@ -839,6 +846,7 @@ struct Transform {
     allocator: Option<IMFVideoSampleAllocatorEx>,
     input_id: u32,
     output_id: u32,
+    profile: String,
     /// Name and error of each setting that was refused.
     refused: Mutex<Vec<(&'static str, String)>>,
 }
@@ -896,6 +904,7 @@ impl Transform {
             allocator: None,
             input_id,
             output_id,
+            profile: String::new(),
             refused: Mutex::default(),
         })
     }
@@ -916,7 +925,7 @@ impl Transform {
         self.set(
             "buffer size",
             &CODECAPI_AVEncCommonBufferSize,
-            trial.buffer_size(bitrate),
+            buffer_size(bitrate, config.software || trial.buffer_in_bytes),
         );
         self.set_bitrate(bitrate);
         self.set("low latency", &CODECAPI_AVLowLatencyMode, true);
@@ -972,15 +981,15 @@ impl Transform {
             VideoCodec::H264 => (
                 MFVideoFormat_H264,
                 [
-                    eAVEncH264VProfile_High.0,
-                    eAVEncH264VProfile_Main.0,
-                    eAVEncH264VProfile_ConstrainedBase.0,
+                    ("High", eAVEncH264VProfile_High.0),
+                    ("Main", eAVEncH264VProfile_Main.0),
+                    ("Constrained Baseline", eAVEncH264VProfile_ConstrainedBase.0),
                 ]
                 .as_slice(),
             ),
             VideoCodec::H265 => (
                 MFVideoFormat_HEVC,
-                [eAVEncH265VProfile_Main_420_8.0].as_slice(),
+                [("Main", eAVEncH265VProfile_Main_420_8.0)].as_slice(),
             ),
         };
         let output = video_type(config, fps, &subtype)?;
@@ -999,14 +1008,24 @@ impl Transform {
             }
         };
         // At the end without a profile, so the encoder can choose.
-        let mut result = Ok(());
-        for profile in profiles.iter().copied().map(Some).chain([None]) {
-            result = try_profile(profile);
-            if result.is_ok() {
-                break;
+        let profiles = profiles.iter().map(|(name, p)| (*name, Some(*p)));
+        let mut accepted = None;
+        let mut errors = Vec::new();
+        for (name, profile) in profiles.chain([("the encoder's own choice", None)]) {
+            match try_profile(profile) {
+                Ok(()) => {
+                    accepted = Some(name);
+                    break;
+                }
+                Err(e) => errors.push(format!("{name}: {}", failed("SetOutputType", &e))),
             }
         }
-        result.map_err(|e| failed("SetOutputType", &e))?;
+        let errors = errors.join("; ");
+        self.profile = match accepted {
+            Some(name) if errors.is_empty() => name.into(),
+            Some(name) => format!("{name} (refused {errors})"),
+            None => return Err(format!("the encoder accepts no profile: {errors}")),
+        };
 
         let input = video_type(config, fps, &MFVideoFormat_NV12)?;
         // SAFETY: a plain call on live interfaces.

@@ -5,6 +5,7 @@
 // a plain thread belongs to that apartment for as long as it exists. The reference is never given
 // back because a thread left behind by `finish_within` may still use COM objects.
 
+use crate::policy::without_paths;
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 use windows::Win32::Foundation::FreeLibrary;
@@ -73,7 +74,8 @@ pub(crate) fn failed(call: &str, error: &Error) -> String {
     if text.trim().is_empty() {
         text = media_foundation_message(code);
     }
-    // Some messages have line breaks inside.
+    // Error texts end up in reports that people send around. Some also have line breaks inside.
+    let text = without_paths(&text);
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = if text.is_empty() {
         "(Windows has no message for this code)"

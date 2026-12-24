@@ -13,13 +13,13 @@ use crate::capture::wgc::Wgc;
 use crate::capture::{Capture, Captured};
 use crate::convert::{Converter, create_texture, describe, staging_texture, texture_desc};
 use crate::display::{Display, create_device, displays};
-use crate::encode::{Encoder, EncoderConfig, Trial};
+use crate::encode::{Encoder, EncoderConfig, Trial, buffer_size};
 use crate::policy::{
-    BARS, Encoding, Output, Pattern, bt709, check_outputs, closing_line, percentile,
+    BARS, Encoding, Output, Pattern, Works, bt709, check_outputs, closing_line, enough_bits,
+    filler, percentile, without_paths,
 };
 use crate::sys::failed;
 use protocol::media::{VideoCodec, has_parameter_sets};
-use std::any::Any;
 use std::fmt::{self, Display as Text};
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -49,6 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, Interface, PCWSTR, w};
 
+const LIST_LIMIT: Duration = Duration::from_secs(10);
 const CAPTURE_TIME: Duration = Duration::from_secs(3);
 /// How long to wait for a first frame while nothing moves.
 const STILL_TIME: Duration = Duration::from_millis(500);
@@ -70,7 +71,10 @@ const CREDIT_LIMIT: Duration = Duration::from_secs(2);
 const EXTRA: usize = 4;
 
 /// Runs all checks. True when at least one capture method and one hardware encoder passed.
+///
+/// Call it once, at the end of the program's life: it changes how crashes are shown.
 pub fn run_selftest(report: &mut dyn Write) -> bool {
+    note_crashes();
     let mut report = Report {
         out: report,
         started: Instant::now(),
@@ -80,20 +84,12 @@ pub fn run_selftest(report: &mut dyn Write) -> bool {
         env!("CARGO_PKG_VERSION")
     ));
     report.line(&windows_version());
-    let found = displays();
-    for d in &found {
-        report.line(&describe_display(d));
-    }
-    if found.is_empty() {
-        report.line("FAIL displays: Windows reports none");
-    }
-    let targets: Vec<Target> = found.iter().map(Target::new).collect();
-    drop(found);
+    let found = report.check("list of displays", LIST_LIMIT, list_displays);
 
     let mut captured = false;
     let mut encoders = Vec::new();
-    let mut compared = false;
-    for target in targets {
+    let mut compared = Vec::new();
+    for target in found.map_or(Vec::new(), |f| f.0) {
         let id = target.id.clone();
         for method in [Method::Wgc, Method::Dxgi] {
             let target = target.clone();
@@ -105,81 +101,145 @@ pub fn run_selftest(report: &mut dyn Write) -> bool {
             captured |= result.is_some();
         }
         let copy = target.clone();
-        report.check(&format!("conversion on {id}"), CONVERT_LIMIT, move |_| {
-            check_conversion(&copy)
+        report.check(&format!("conversion on {id}"), CONVERT_LIMIT, move |log| {
+            check_conversion(&copy, log)
         });
         for codec in [VideoCodec::H265, VideoCodec::H264] {
-            let name = |textures| {
-                let codec = codec.as_str();
-                format!("{codec} hardware encoder with {textures} textures on {id}")
-            };
-            let mut encode = |name: &str, trial| {
-                let target = target.clone();
-                report.check(name, ENCODE_LIMIT, move |log| {
-                    check_encoder(&target, codec, false, trial, log)
-                })
-            };
-            // The way the program does it. The other way only tells what is wrong with it.
-            let mut trial = Trial::default();
-            let allocator = encode(&name("allocator"), trial);
-            let mut fresh = None;
-            if allocator.is_none() {
-                trial.fresh_textures = true;
-                fresh = encode(&name("fresh"), trial);
-            }
+            let passed = first_that_passes(&mut report, &target, codec, false);
             encoders.push(Encoding {
                 name: format!("{} on {id}", codec.as_str()),
-                allocator: allocator.is_some(),
-                fresh: fresh.is_some(),
+                wanted_fps: rates(codec, target.refresh)[0],
+                works: passed.as_ref().map(|(run, _)| Works {
+                    fps: run.fps,
+                    fresh: run.trial.fresh_textures,
+                }),
             });
-            if let Some(bits) = allocator.or(fresh).filter(|_| !compared) {
-                compared = true;
-                compare_buffer_sizes(&mut report, &target, codec, trial, &bits);
+            if let Some((run, encoded)) = passed.filter(|_| !compared.contains(&codec)) {
+                compared.push(codec);
+                compare_buffer_sizes(&mut report, &target, run, &encoded);
             }
         }
-        let copy = target.clone();
-        report.check(
-            &format!("H264 software encoder on {id}"),
-            ENCODE_LIMIT,
-            move |log| check_encoder(&copy, VideoCodec::H264, true, Trial::default(), log),
-        );
+        first_that_passes(&mut report, &target, VideoCodec::H264, true);
     }
     let (passed, line) = closing_line(captured, &encoders);
     report.line(&line);
     passed
 }
 
-/// Encodes once more with the other reading of the buffer size and shows both runs. Only a
-/// measurement: it says neither PASS nor FAIL.
-fn compare_buffer_sizes(
+/// One way to run an encoder.
+#[derive(Clone, Copy)]
+struct Run {
+    codec: VideoCodec,
+    software: bool,
+    fps: u32,
+    trial: Trial,
+}
+
+impl Run {
+    fn name(&self) -> String {
+        let (codec, fps) = (self.codec.as_str(), self.fps);
+        match (self.software, self.trial.fresh_textures) {
+            (true, _) => format!("{codec} software encoder at {fps} fps"),
+            (_, false) => format!("{codec} hardware encoder at {fps} fps with allocator textures"),
+            (_, true) => format!("{codec} hardware encoder at {fps} fps with fresh textures"),
+        }
+    }
+}
+
+/// The frame rates to try: the one the program would use, and for H.264 also 60. Its levels limit
+/// the pixels per second, and an encoder that keeps to them is not broken.
+fn rates(codec: VideoCodec, refresh: u32) -> Vec<u32> {
+    let full = refresh.clamp(1, MAX_FPS);
+    if codec == VideoCodec::H264 && full > 60 {
+        vec![full, 60]
+    } else {
+        vec![full]
+    }
+}
+
+/// Checks an encoder the way the program uses it, and only when that fails in other ways, to
+/// learn why. The first way that passes ends it.
+fn first_that_passes(
     report: &mut Report,
     target: &Target,
     codec: VideoCodec,
-    trial: Trial,
-    bits: &Encoded,
-) {
-    let in_bytes = Trial {
-        buffer_in_bytes: true,
-        ..trial
-    };
+    software: bool,
+) -> Option<(Run, Encoded)> {
+    // The software encoder takes no textures.
+    let textures: &[bool] = if software { &[false] } else { &[false, true] };
+    for fps in rates(codec, target.refresh) {
+        for &fresh_textures in textures {
+            let run = Run {
+                codec,
+                software,
+                fps,
+                trial: Trial {
+                    fresh_textures,
+                    ..Trial::default()
+                },
+            };
+            let copy = target.clone();
+            let passed = report.check(
+                &format!("{} on {}", run.name(), target.id),
+                ENCODE_LIMIT,
+                move |log| check_encoder(&copy, run, log),
+            );
+            if let Some(encoded) = passed {
+                return Some((run, encoded));
+            }
+        }
+    }
+    None
+}
+
+/// Repeats the run that passed with the other reading of the buffer size and shows both. Only a
+/// measurement: it says neither PASS nor FAIL.
+fn compare_buffer_sizes(report: &mut Report, target: &Target, run: Run, bits: &Encoded) {
+    let mut other = run;
+    other.trial.buffer_in_bytes = true;
     let name = format!(
         "buffer size comparison with {} on {}",
-        codec.as_str(),
+        run.codec.as_str(),
         target.id
     );
     let copy = target.clone();
     let bytes = report.run(&name, ENCODE_LIMIT, move |log| {
-        check_encoder(&copy, codec, false, in_bytes, log)
+        check_encoder(&copy, other, log)
     });
     report.line(&format!("MEASURED {name}:"));
-    let size = trial.buffer_size(BITRATE);
+    let size = buffer_size(BITRATE, false);
     report.line(&format!(
         "  {size:8} (half the bitrate): {}",
         bits.figures()
     ));
     let bytes = bytes.map_or_else(|e| format!("no result: {e}"), |b| b.figures());
-    let size = in_bytes.buffer_size(BITRATE);
+    let size = buffer_size(BITRATE, true);
     report.line(&format!("  {size:8} (half a second in bytes): {bytes}"));
+}
+
+/// Crashes on any thread that are not in the report yet.
+static CRASHES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Collects crashes for the report. Replaces the usual message, which has a path of the PC that
+/// this program was built on.
+fn note_crashes() {
+    std::panic::set_hook(Box::new(|info| {
+        let place = info.location().map_or(String::new(), |l| {
+            let file = l.file().rsplit(['/', '\\']).next().unwrap_or_default();
+            format!(" at {file}:{}", l.line())
+        });
+        let text = without_paths(info.payload_as_str().unwrap_or("no reason given"));
+        let thread = std::thread::current();
+        let thread = thread.name().unwrap_or("unnamed");
+        let crash = format!("thread \"{thread}\" crashed{place}: {text}");
+        // For the case that the thread that writes the report is the one that crashed. Not
+        // `eprintln`, which crashes itself when there is no console.
+        let _ = writeln!(std::io::stderr(), "{crash}");
+        CRASHES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(crash);
+    }));
 }
 
 struct Report<'a> {
@@ -225,10 +285,10 @@ impl Report<'_> {
             .spawn(move || {
                 let log = Log(sender);
                 let result = catch_unwind(AssertUnwindSafe(|| body(&log)))
-                    .unwrap_or_else(|panic| Err(crash(&*panic)));
+                    .unwrap_or_else(|_| Err("the check crashed, see above".into()));
                 let _ = log.0.send(News::Done(result));
             });
-        match started {
+        let result = match started {
             Err(e) => Err(format!("cannot start a thread: {e}")),
             Ok(_) => {
                 let deadline = Instant::now() + limit;
@@ -251,17 +311,13 @@ impl Report<'_> {
                     }
                 }
             }
+        };
+        let crashes = std::mem::take(&mut *CRASHES.lock().unwrap_or_else(PoisonError::into_inner));
+        for crash in crashes {
+            self.line(&format!("  {crash}"));
         }
+        result
     }
-}
-
-fn crash(panic: &(dyn Any + Send)) -> String {
-    let text = panic
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| panic.downcast_ref::<&str>().copied())
-        .unwrap_or("no reason given");
-    format!("the check crashed: {text}")
 }
 
 enum News<T> {
@@ -299,6 +355,26 @@ impl Target {
             refresh: d.info.refresh_rate,
         }
     }
+}
+
+/// What the list of displays gives to the other checks.
+struct Found(Vec<Target>);
+
+impl fmt::Display for Found {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{} found", self.0.len())
+    }
+}
+
+fn list_displays(log: &Log<Found>) -> Result<Found, String> {
+    let found = displays();
+    for d in &found {
+        log.line(describe_display(d));
+    }
+    if found.is_empty() {
+        return Err("Windows reports none".into());
+    }
+    Ok(Found(found.iter().map(Target::new).collect()))
 }
 
 fn find(id: &str) -> Result<Display, String> {
@@ -342,7 +418,7 @@ fn describe_display(d: &Display) -> String {
         if i.primary { ", primary" } else { "" },
         d.hdr()
             .map_or("unknown", |on| if on { "on" } else { "off" }),
-        i.gpu,
+        without_paths(&i.gpu),
         driver_version(&d.adapter),
     )
 }
@@ -457,8 +533,18 @@ fn check_capture(target: &Target, method: Method, log: &Log<String>) -> Result<S
         look_at_still_desktop(target, log);
     }
     let window = Animation::start(target.id.clone())?;
-    let started = Instant::now();
-    let mut capture = method.open(&target.id, log)?;
+    let mut started = Instant::now();
+    let mut capture = match (method, method.open(&target.id, log)) {
+        // Windows allows a program one duplication per display, and the one from before may not
+        // be released yet.
+        (Method::Dxgi, Err(e)) => {
+            log.line(format!("trying once more after: {e}"));
+            std::thread::sleep(Duration::from_secs(1));
+            started = Instant::now();
+            method.open(&target.id, log)?
+        }
+        (_, opened) => opened?,
+    };
     let mut ages = Vec::new();
     let (mut first, mut last) = (None, None);
     let (mut empty, mut reopened) = (0, 0);
@@ -739,7 +825,7 @@ impl Picture {
     }
 }
 
-fn check_conversion(target: &Target) -> Result<String, String> {
+fn check_conversion(target: &Target, log: &Log<String>) -> Result<String, String> {
     let (width, height) = (target.width, target.height);
     let device = create_device(&find(&target.id)?.adapter)?;
     let picture = Picture::new(&device, width, height)?;
@@ -775,20 +861,19 @@ fn check_conversion(target: &Target) -> Result<String, String> {
     // SAFETY: balances the Map above; `mapped` is not used any more.
     unsafe { context.Unmap(&staging, 0) };
 
-    let (difference, bar) = (0..BARS.len())
-        .map(|bar| {
-            let want = bt709(BARS[bar]);
-            let most = (0..3).map(|i| want[i].abs_diff(found[bar][i])).max();
-            (most.unwrap_or(0), bar)
-        })
-        .max()
-        .unwrap_or_default();
+    let mut difference = 0;
+    for (rgb, found) in BARS.into_iter().zip(found) {
+        let expected = bt709(rgb);
+        log.line(format!(
+            "RGB {rgb:?}: expected YCbCr {expected:?}, found {found:?}"
+        ));
+        for (e, f) in expected.into_iter().zip(found) {
+            difference = difference.max(e.abs_diff(f));
+        }
+    }
     if difference > COLOUR_TOLERANCE {
         return Err(format!(
-            "colours are off by up to {difference} steps of 255: RGB {:?} became YCbCr {:?} instead of {:?}",
-            BARS[bar],
-            found[bar],
-            bt709(BARS[bar])
+            "colours are off by up to {difference} steps of 255"
         ));
     }
     Ok(format!(
@@ -803,6 +888,8 @@ struct Got {
     key: bool,
     parameter_sets: bool,
     bytes: usize,
+    /// How many of the bytes only fill up the bitrate.
+    filler: usize,
     /// The first bytes, to see what is wrong when it is not a proper stream.
     head: Vec<u8>,
 }
@@ -816,7 +903,7 @@ struct Encoded {
     p50: Option<Duration>,
     p95: Option<Duration>,
     /// As the driver reports it.
-    buffer_size: Result<u32, String>,
+    reported_buffer: Result<u32, String>,
 }
 
 impl fmt::Display for Encoded {
@@ -835,7 +922,7 @@ impl Encoded {
             self.largest_later / 1000,
             ms(self.p50),
             ms(self.p95),
-            match &self.buffer_size {
+            match &self.reported_buffer {
                 Ok(size) => format!("driver reports buffer size {size}"),
                 Err(e) => format!("driver does not report its buffer size ({e})"),
             }
@@ -843,15 +930,14 @@ impl Encoded {
     }
 }
 
-fn check_encoder(
-    target: &Target,
-    codec: VideoCodec,
-    software: bool,
-    trial: Trial,
-    log: &Log<Encoded>,
-) -> Result<Encoded, String> {
+fn check_encoder(target: &Target, run: Run, log: &Log<Encoded>) -> Result<Encoded, String> {
     let (width, height) = (target.width, target.height);
-    let fps = target.refresh.clamp(1, MAX_FPS);
+    let Run {
+        codec,
+        software,
+        fps,
+        trial,
+    } = run;
     let device = create_device(&find(&target.id)?.adapter)?;
     let picture = Picture::new(&device, width, height)?;
     let mut converter = Converter::new(&device, width, height)?;
@@ -878,6 +964,7 @@ fn check_encoder(
                 key: f.key,
                 parameter_sets: f.key && has_parameter_sets(codec, head),
                 bytes: f.data.len(),
+                filler: filler(codec, &f.data),
                 head: head[..head.len().min(16)].to_vec(),
             };
             sink.lock()
@@ -885,7 +972,8 @@ fn check_encoder(
                 .push(got);
         }),
     )?;
-    log.line(format!("encoder: {}", encoder.name()));
+    log.line(format!("encoder: {}", without_paths(encoder.name())));
+    log.line(format!("profile: {}", encoder.profile()));
     let refused = encoder.refused();
     for refusal in &refused {
         log.line(format!("refused setting: {refusal}"));
@@ -930,7 +1018,7 @@ fn check_encoder(
         wait_for_outputs(&count);
     }
     let error = encoder.error();
-    let buffer_size = encoder.buffer_size();
+    let reported_buffer = encoder.reported_buffer_size();
     // What it only refused while running, such as a keyframe on request.
     for refusal in encoder.refused().iter().filter(|r| !refused.contains(r)) {
         log.line(format!("refused setting: {refusal}"));
@@ -963,6 +1051,7 @@ fn check_encoder(
         .map(|g| g.encoded_at.saturating_duration_since(g.captured_at))
         .collect();
     let bytes: usize = got.iter().map(|g| g.bytes).sum();
+    let filler: usize = got.iter().map(|g| g.filler).sum();
     let largest = got.iter().max_by_key(|g| g.bytes);
     let keys: Vec<String> = got
         .iter()
@@ -988,6 +1077,12 @@ fn check_encoder(
         largest.map_or(0, |g| g.bytes / 1000),
         ms(percentile(&times, 100)),
     ));
+    if filler > 0 {
+        log.line(format!(
+            "{} % of all bytes are filler",
+            filler * 100 / bytes.max(1)
+        ));
+    }
     let megabits = bytes as f64 * 8.0 / took.as_secs_f64() / 1e6;
     let (p50, p95) = (percentile(&times, 50), percentile(&times, 95));
     let summary = format!(
@@ -1002,6 +1097,7 @@ fn check_encoder(
         let head = got.first().map_or(&[][..], |g| &g.head);
         format!("{e}; {summary}; the first output starts with {head:02X?}")
     })?;
+    enough_bits(bytes - filler, FRAMES, BITRATE, fps).map_err(|e| format!("{e}; {summary}"))?;
     Ok(Encoded {
         summary,
         megabits,
@@ -1009,7 +1105,7 @@ fn check_encoder(
         largest_later: got.iter().skip(1).map(|g| g.bytes).max().unwrap_or(0),
         p50,
         p95,
-        buffer_size,
+        reported_buffer,
     })
 }
 

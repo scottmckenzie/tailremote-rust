@@ -2,6 +2,7 @@
 // A port of the SDR path of TailRemote's DesktopColor.cpp.
 
 use crate::display::multithread;
+use crate::policy::without_paths;
 use crate::sys::failed;
 use std::ffi::c_void;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
@@ -367,10 +368,12 @@ fn compile(name: &str, entry: PCSTR, target: PCSTR) -> Result<ID3DBlob, String> 
             let text = errors.map_or(String::new(), |b| {
                 String::from_utf8_lossy(bytes(&b)).into_owned()
             });
-            let text = text.trim_end_matches(['\0', '\r', '\n']);
+            // The compiler puts the current folder in front of the source's name.
+            let text = without_paths(text.trim_end_matches(['\0', '\r', '\n']));
             Err(format!(
-                "{}: {text}",
-                failed(&format!("D3DCompile {name}"), &e)
+                "{}: {}",
+                failed(&format!("D3DCompile {name}"), &e),
+                text.replace('\n', "; ")
             ))
         }
     }
