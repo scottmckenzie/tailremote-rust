@@ -1,0 +1,22 @@
+[package]
+name = "protocol-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+protocol = { path = ".." }
+
+# Its own workspace, so the main workspace and its stable toolchain skip it.
+[workspace]
+
+[[bin]]
+name = "input"
+path = "fuzz_targets/input.rs"
+test = false
+doc = false
+bench = false
