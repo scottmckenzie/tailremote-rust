@@ -1,0 +1,22 @@
+[package]
+name = "net-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+net = { path = ".." }
+
+# Its own workspace, so the main workspace and its stable toolchain skip it.
+[workspace]
+
+[[bin]]
+name = "http"
+path = "fuzz_targets/http.rs"
+test = false
+doc = false
+bench = false

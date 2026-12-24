@@ -6,3 +6,12 @@ license.workspace = true
 
 [dependencies]
 protocol = { path = "../protocol" }
+httparse = "1"
+getrandom = "0.4"
+subtle = "2"
+
+[build-dependencies]
+flate2 = "1"
+
+[dev-dependencies]
+flate2 = "1"
