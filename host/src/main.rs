@@ -154,8 +154,14 @@ fn selftest() -> ExitCode {
 
 #[cfg(windows)]
 fn flash() -> ExitCode {
-    eprintln!("Not built yet.");
-    ExitCode::FAILURE
+    println!("Black and white window for tools/click-latency.js. Click to switch, Esc to close.");
+    match win::flash::run_flash() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("flash: {message}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(not(windows))]
