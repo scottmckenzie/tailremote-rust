@@ -25,6 +25,7 @@ function makePage({ host = PLAIN, luma = BLACK, seed = 1, videoWidth = 1280, hid
   let listeners = 0;
   let clicks = 0;
   let truth = luma; // what the host shows now
+  let presented = 0; // the video's count of presented frames
 
   const add = (fn, ms, mine) => {
     const id = nextId++;
@@ -46,11 +47,12 @@ function makePage({ host = PLAIN, luma = BLACK, seed = 1, videoWidth = 1280, hid
     cancelVideoFrameCallback: (id) => frameCallbacks.delete(id),
   };
   // A new picture on the screen and the frame that reports it.
-  const show = (value, presented = now) => {
+  const show = (value, at = now, skipped = 0) => {
     video.luma = value;
+    presented += 1 + skipped;
     const callbacks = [...frameCallbacks.values()];
     frameCallbacks.clear();
-    for (const fn of callbacks) fn(now + 4, { presentationTime: presented });
+    for (const fn of callbacks) fn(now + 4, { presentationTime: at, presentedFrames: presented });
   };
   const stage = {
     getBoundingClientRect: () => ({ left: 100, top: 50, width: 1280, height: 720 }),
@@ -66,7 +68,7 @@ function makePage({ host = PLAIN, luma = BLACK, seed = 1, videoWidth = 1280, hid
       for (const before of answer.grey ?? []) {
         add(() => show(100 + before), answer.delay - before, false);
       }
-      add(() => show(target, answer.stale ? downs.at(-1).at - 1 : now), answer.delay, false);
+      add(() => show(target, answer.stale ? downs.at(-1).at - 1 : now, answer.jump ? 1 : 0), answer.delay, false);
       return true;
     },
   };
@@ -154,6 +156,8 @@ test('a constant delay is reported exactly, and the clicks are what the page nee
   assert.equal(result.missed, 0);
   assert.equal(result.p50, 50);
   assert.equal(result.p95, 50);
+  assert.equal(result.unclear, 0);
+  assert.equal(result.jumped, 0);
   assert.deepEqual(result.values, Array(100).fill(50));
   // One object, printed once, that can be copied.
   assert.equal(page.logs.length, 1);
@@ -249,6 +253,19 @@ test('pictures between black and white are ignored', async () => {
   const result = await page.run();
   assert.equal(result.missed, 0);
   assert.deepEqual(result.values, Array(100).fill(55));
+  // Every click had one before the clear picture: its time may be a frame late.
+  assert.equal(result.unclear, 100);
+});
+
+test('clicks with an in-between picture or skipped frames before the answer are counted', async () => {
+  const page = makePage({
+    host: (n) => ({ delay: 40, grey: n % 10 === 0 ? [12] : [], jump: n % 4 === 1 }),
+  });
+  const result = await page.run();
+  assert.equal(result.count, 100);
+  assert.equal(result.unclear, 10);
+  assert.equal(result.jumped, 25);
+  assert.deepEqual(result.values, Array(100).fill(40));
 });
 
 test('a second and a third run work, and nothing is left behind', async () => {

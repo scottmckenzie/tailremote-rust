@@ -6,7 +6,10 @@
 // 2. In the browser: open the viewer page of the host, wait for the picture, open the console,
 //    paste this whole file and press Enter. It takes about 45 s.
 // 3. Copy the JSON line it prints. It has count, missed (clicks without a clear answer), p50 and
-//    p95 in milliseconds, and every value.
+//    p95 in milliseconds, and every value. Two more counts say how sure the times are: `unclear`
+//    is the number of answered clicks in which a picture between black and white came before the
+//    clear one, and `jumped` those in which the browser skipped presented frames before the
+//    answer. In both the time can be one frame late. Many of them make a run less reliable.
 //
 // It clicks 100 times in the middle of #stage, as a mouse does: mousedown, and 30 ms later
 // mouseup. The delay is the time the changed picture was presented, as the browser reports it
@@ -77,20 +80,31 @@
   // Every frame that the video presents goes to `watcher` while a click waits for its answer.
   let watcher = null;
   let frameHandle = 0;
+  let lastPresented = null;
+  let sawUnclear = false;
   let timeSource = null;
   const onFrame = (now, meta) => {
     frameHandle = video.requestVideoFrameCallback(onFrame);
+    // The browser gives one callback per screen refresh, however many frames it presented.
+    const presented = typeof meta?.presentedFrames === 'number' ? meta.presentedFrames : null;
+    const jumped = presented !== null && lastPresented !== null && presented - lastPresented > 1;
+    lastPresented = presented;
     if (!watcher) return;
     const colour = colourOf(brightness());
-    if (!colour) return;
+    if (!colour) {
+      sawUnclear = true;
+      return;
+    }
     // Firefox may not say when the frame was presented. Then the time of this call is used.
     const source = typeof meta?.presentationTime === 'number' ? 'presentationTime' : 'callbackTime';
     timeSource = timeSource && timeSource !== source ? 'mixed' : source;
-    watcher(colour, source === 'presentationTime' ? meta.presentationTime : now);
+    watcher(colour, source === 'presentationTime' ? meta.presentationTime : now, jumped);
   };
 
   const values = [];
   let missed = 0;
+  let unclear = 0;
+  let jumped = 0;
   let refusal = null;
   stage[busy] = true;
   frameHandle = video.requestVideoFrameCallback(onFrame);
@@ -112,19 +126,21 @@
         break;
       }
       const changed = new Promise((resolve) => {
-        watcher = (colour, time) => colour !== from && resolve(time);
+        watcher = (colour, time, jump) => colour !== from && resolve({ time, jump });
       });
       const spot = { clientX: x, clientY: y, button: 0, detail: 1, bubbles: true, cancelable: true, view: window };
       const down = new MouseEvent('mousedown', { ...spot, buttons: 1 });
       const up = new MouseEvent('mouseup', { ...spot, buttons: 0 });
+      sawUnclear = false;
       const click = performance.now();
       stage.dispatchEvent(down);
       const released = sleep(HOLD_MS).then(() => window.dispatchEvent(up));
-      const time = await Promise.race([changed, sleep(WAIT_MS).then(() => null)]);
+      const answer = await Promise.race([changed, sleep(WAIT_MS).then(() => null)]);
+      const time = answer && answer.time;
       watcher = null;
       await released;
       // A picture presented before the click is not its answer, and neither is no picture.
-      if (time === null || time < click) {
+      if (!answer || time < click) {
         missed++;
         if (!values.length && missed >= GIVE_UP) {
           refusal =
@@ -136,6 +152,8 @@
         next = performance.now();
       } else {
         values.push(Math.round((time - click) * 100) / 100);
+        if (sawUnclear) unclear++;
+        if (answer.jump) jumped++;
       }
       next += GAP_MS[0] + Math.random() * (GAP_MS[1] - GAP_MS[0]);
       await sleep(Math.max(0, next - performance.now()));
@@ -151,7 +169,7 @@
   // Nearest rank: the smallest value that at least `percent` of all values do not exceed.
   const sorted = [...values].sort((a, b) => a - b);
   const percentile = (percent) => (sorted.length ? sorted[Math.ceil((sorted.length * percent) / 100) - 1] : null);
-  const result = { count: values.length, missed, p50: percentile(50), p95: percentile(95), timeSource, values };
+  const result = { count: values.length, missed, p50: percentile(50), p95: percentile(95), unclear, jumped, timeSource, values };
   console.log(JSON.stringify(result));
   return result;
 })();
