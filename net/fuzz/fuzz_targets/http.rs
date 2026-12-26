@@ -5,6 +5,11 @@ use std::net::SocketAddr;
 
 use libfuzzer_sys::fuzz_target;
 
+// The file itself, so that only `httparse` is built with the sanitizers. It uses nothing else.
+#[allow(dead_code)]
+#[path = "../../src/http.rs"]
+mod http;
+
 // Whatever a client sends, parsing must not panic or hand back an oversized body.
 fuzz_target!(|data: &[u8]| {
     let a = SocketAddr::from(([127, 0, 0, 1], 1));
@@ -16,7 +21,7 @@ fuzz_target!(|data: &[u8]| {
     for r in readers.iter_mut() {
         // Like a kept-alive connection: several requests from the same bytes.
         for _ in 0..8 {
-            match net::read_request(r, a, a) {
+            match http::read_request(r, a, a) {
                 Ok(Some(req)) => assert!(req.body.len() <= 256 * 1024),
                 Ok(None) | Err(_) => break,
             }

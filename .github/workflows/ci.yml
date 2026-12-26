@@ -33,33 +33,53 @@ env:
 
 # Every job runs one tools/ script that can also be run by hand on a Debian machine, or one cargo
 # command. tools/ci-setup.sh installs what the job needs, with pinned versions and checksums.
+#
+# Caches are restored first and saved right after the step that made them, before any step that
+# can fail, because a failed job saves nothing at its end. A save needs no hit to be missing and
+# is only for runs allowed by CACHE_SAVE. A cache is named by what it holds (versions, lock file),
+# so that a change of either starts a new one; none uses a restore-keys prefix except the cargo
+# registry, which only grows by what Cargo.lock adds. Every long step has its own time limit, so a
+# slow download or build cannot use the time of the steps that follow.
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Cold, on the ARM64 runner (11 times slower than a PC, two jobs at a time): about 7 min of
+    # clippy, 20 of building the tests, 5 of running them. With the caches about 8 min.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: machine
         run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: env.CACHE_SAVE == 'true'
+      - name: Restore cargo registry
+        id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
           key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ steps.machine.outputs.arch }}-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: env.CACHE_SAVE != 'true'
+      - name: Restore build of the dependencies
+        id: target
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ steps.machine.outputs.arch }}-
+          path: target
+          key: target-test-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
       - run: tools/ci-setup.sh test
+        timeout-minutes: 10
+      - name: Download crates
+        run: cargo fetch --locked
+        timeout-minutes: 10
+      - name: Save cargo registry
+        if: env.CACHE_SAVE == 'true' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Format
         run: |
           cargo fmt --all --check
@@ -67,32 +87,36 @@ jobs:
           cargo fmt --manifest-path net/fuzz/Cargo.toml --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features net/fake --locked -- -D warnings
+        timeout-minutes: 20
+      - name: Build the tests
+        run: cargo test --workspace --features net/fake --locked --no-run
+        timeout-minutes: 30
+      - name: Save build of the dependencies
+        if: env.CACHE_SAVE == 'true' && steps.target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: target-test-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+      # --no-fail-fast: one failing test program must not hide what the others say.
       - name: Rust tests
-        run: cargo test --workspace --features net/fake --locked
+        run: cargo test --workspace --features net/fake --locked --no-fail-fast
+        timeout-minutes: 15
       - name: Client tests
         run: node --test tests/*.test.mjs
+        timeout-minutes: 5
 
   fuzz:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: machine
         run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: env.CACHE_SAVE == 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.cargo/bin/cargo-fuzz
-          # The version of cargo-fuzz is in tools/ci-setup.sh. Change this name with it.
-          key: fuzz-cargo-fuzz-0.13.2-${{ steps.machine.outputs.arch }}-${{ hashFiles('protocol/fuzz/Cargo.lock', 'net/fuzz/Cargo.lock') }}
-          restore-keys: fuzz-cargo-fuzz-0.13.2-${{ steps.machine.outputs.arch }}-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: env.CACHE_SAVE != 'true'
+      - name: Restore cargo registry and cargo-fuzz
+        id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -101,50 +125,101 @@ jobs:
           key: fuzz-cargo-fuzz-0.13.2-${{ steps.machine.outputs.arch }}-${{ hashFiles('protocol/fuzz/Cargo.lock', 'net/fuzz/Cargo.lock') }}
           restore-keys: fuzz-cargo-fuzz-0.13.2-${{ steps.machine.outputs.arch }}-
       - run: tools/ci-setup.sh fuzz
+        timeout-minutes: 30
+      - name: Download crates
+        run: |
+          cargo fetch --locked --manifest-path protocol/fuzz/Cargo.toml
+          cargo fetch --locked --manifest-path net/fuzz/Cargo.toml
+        timeout-minutes: 10
+      - name: Save cargo registry and cargo-fuzz
+        if: env.CACHE_SAVE == 'true' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-fuzz
+          key: fuzz-cargo-fuzz-0.13.2-${{ steps.machine.outputs.arch }}-${{ hashFiles('protocol/fuzz/Cargo.lock', 'net/fuzz/Cargo.lock') }}
       - run: tools/fuzz.sh
+        timeout-minutes: 30
 
   windows:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Cold on the ARM64 runner: about 10 min to build cargo-xwin, 10 to fetch and unpack Microsoft's
+    # files, 6 of clippy, 12 for the release build. With the caches about 20 min. No cache of
+    # target/: the program that is shipped must not come from old build output.
+    timeout-minutes: 90
+    env:
+      # Only this machine type of Microsoft's files is fetched, and every cargo xwin call uses it.
+      XWIN_ARCH: x86_64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: machine
         run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: env.CACHE_SAVE == 'true'
+      - id: keys
+        run: |
+          . tools/xwin-env.sh
+          echo "program=$XWIN_PROGRAM_KEY" >> "$GITHUB_OUTPUT"
+          echo "files=$XWIN_FILES_KEY" >> "$GITHUB_OUTPUT"
+      - name: Restore cargo registry
+        id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
           key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ steps.machine.outputs.arch }}-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: env.CACHE_SAVE != 'true'
+      - name: Restore cargo-xwin
+        id: program
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ steps.machine.outputs.arch }}-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: env.CACHE_SAVE == 'true'
-        with:
-          path: ~/.cache/cargo-xwin
-          # Microsoft's headers and libraries, fetched by cargo-xwin. Its version is in
-          # tools/ci-setup.sh. Change this name with it.
-          key: xwin-windows-0.25.0-${{ steps.machine.outputs.arch }}
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: env.CACHE_SAVE != 'true'
+          path: ~/.cargo/bin/cargo-xwin
+          key: ${{ steps.keys.outputs.program }}
+      - name: Restore Microsoft's files
+        id: files
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/cargo-xwin
-          key: xwin-windows-0.25.0-${{ steps.machine.outputs.arch }}
+          key: ${{ steps.keys.outputs.files }}
       - run: tools/ci-setup.sh windows
+        timeout-minutes: 45
+      - name: Save cargo-xwin
+        if: env.CACHE_SAVE == 'true' && steps.program.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-xwin
+          key: ${{ steps.keys.outputs.program }}
+      - name: Download crates
+        run: cargo fetch --locked
+        timeout-minutes: 10
+      - name: Save cargo registry
+        if: env.CACHE_SAVE == 'true' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Fetch Microsoft's files
+        run: tools/xwin-fetch.sh x86_64
+        timeout-minutes: 30
+      - name: Save Microsoft's files
+        if: env.CACHE_SAVE == 'true' && steps.files.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/cargo-xwin
+          key: ${{ steps.keys.outputs.files }}
       - name: Clippy for Windows
-        run: cargo xwin clippy --workspace --locked --target x86_64-pc-windows-msvc -- -D warnings
+        run: |
+          . tools/xwin-env.sh
+          cargo xwin clippy --workspace --locked --target x86_64-pc-windows-msvc -- -D warnings
+        timeout-minutes: 25
       - name: Release build, size and imports
         run: tools/size.sh
+        timeout-minutes: 30
       - name: Upload the program
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -155,39 +230,84 @@ jobs:
 
   wine:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Cold on the ARM64 runner: as `windows` up to the fetch, then about 25 min of building the
+    # tests. With the caches about 8 min.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: machine
         run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: env.CACHE_SAVE == 'true'
+      - id: keys
+        run: |
+          . tools/xwin-env.sh
+          echo "program=$XWIN_PROGRAM_KEY" >> "$GITHUB_OUTPUT"
+          echo "files=$XWIN_FILES_KEY" >> "$GITHUB_OUTPUT"
+      - name: Restore cargo registry
+        id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
           key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ steps.machine.outputs.arch }}-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: env.CACHE_SAVE != 'true'
+      - name: Restore cargo-xwin
+        id: program
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ steps.machine.outputs.arch }}-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: env.CACHE_SAVE == 'true'
-        with:
-          path: ~/.cache/cargo-xwin
-          key: xwin-wine-0.25.0-${{ steps.machine.outputs.arch }}
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: env.CACHE_SAVE != 'true'
+          path: ~/.cargo/bin/cargo-xwin
+          key: ${{ steps.keys.outputs.program }}
+      - name: Restore Microsoft's files
+        id: files
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/cargo-xwin
-          key: xwin-wine-0.25.0-${{ steps.machine.outputs.arch }}
+          key: ${{ steps.keys.outputs.files }}
       - run: tools/ci-setup.sh wine
+        timeout-minutes: 45
+      - name: Save cargo-xwin
+        if: env.CACHE_SAVE == 'true' && steps.program.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-xwin
+          key: ${{ steps.keys.outputs.program }}
+      - name: Download crates
+        run: cargo fetch --locked
+        timeout-minutes: 10
+      - name: Save cargo registry
+        if: env.CACHE_SAVE == 'true' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Fetch Microsoft's files
+        run: tools/xwin-fetch.sh native
+        timeout-minutes: 30
+      - name: Save Microsoft's files
+        if: env.CACHE_SAVE == 'true' && steps.files.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/cargo-xwin
+          key: ${{ steps.keys.outputs.files }}
+      - name: Restore build of the tests
+        id: target
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: target-wine-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+      - name: Build the tests for Windows
+        run: tools/wine-tests.sh --build-only
+        timeout-minutes: 45
+      - name: Save build of the tests
+        if: env.CACHE_SAVE == 'true' && steps.target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: target-wine-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
       - name: Windows tests and self-test under Wine
         run: tools/wine-tests.sh
+        timeout-minutes: 20

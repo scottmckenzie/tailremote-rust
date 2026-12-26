@@ -17,3 +17,13 @@ strip = true        # panic stays "unwind": one bad connection must not stop the
 inherits = "release"
 lto = false
 codegen-units = 16
+
+# Debug builds and `cargo test` build the dependencies with a little optimisation. Unoptimised,
+# str0m's packet handling and encryption take about 5 times as long (a 400 KB frame: 307 ms
+# against 58 ms), and on a slow machine the session tests missed their deadlines (the CI runner,
+# 11 times slower than a PC, failed three). Only the dependencies: this workspace's own code stays
+# quick to build and easy to debug. No debug info for them, which keeps `target/` a third of its
+# size.
+[profile.dev.package."*"]
+opt-level = 1
+debug = false

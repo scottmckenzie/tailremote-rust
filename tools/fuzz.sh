@@ -18,24 +18,34 @@ echo "$(rustc +"$nightly" --version), $(cargo fuzz --version)"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+stamp() { echo "[$((SECONDS))s] $*"; }
+
+# Builds, then fuzzes, one target; says when each starts, because the build can take much longer
+# than the fuzzing on a slow machine. Everything cargo and libFuzzer print goes to a file.
+one() { # crate, target
+    local log=$work/$1-$2.txt
+    cd "$1/fuzz"
+    stamp "$1 $2: building"
+    cargo +"$nightly" fuzz build "$2" >"$log" 2>&1 || return 1
+    stamp "$1 $2: built, fuzzing for $seconds s"
+    # -timeout: the default is 20 minutes, which would hide a hang.
+    cargo +"$nightly" fuzz run "$2" -- -max_total_time="$seconds" -timeout=20 >>"$log" 2>&1
+}
+
 pids=()
 names=()
 for target in protocol:input net:http; do
-    crate=${target%%:*}
-    name=${target##*:}
-    # -timeout: the default is 20 minutes, which would hide a hang.
-    (cd "$crate/fuzz" && cargo +"$nightly" fuzz run "$name" -- \
-        -max_total_time="$seconds" -timeout=20) >"$work/$crate-$name.txt" 2>&1 &
+    one "${target%%:*}" "${target##*:}" &
     pids+=("$!")
-    names+=("$crate-$name")
+    names+=("${target%%:*}-${target##*:}")
 done
 
 failed=0
 for i in "${!pids[@]}"; do
     if wait "${pids[$i]}"; then
-        echo "PASS ${names[$i]}: $(grep -E '^Done [0-9]+ runs' "$work/${names[$i]}.txt" | tail -n 1)"
+        stamp "PASS ${names[$i]}: $(grep -E '^Done [0-9]+ runs' "$work/${names[$i]}.txt" | tail -n 1)"
     else
-        echo "FAIL ${names[$i]}: output follows"
+        stamp "FAIL ${names[$i]}: output follows"
         tail -n 200 "$work/${names[$i]}.txt"
         failed=1
     fi

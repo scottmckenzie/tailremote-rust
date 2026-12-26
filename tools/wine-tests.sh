@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Usage: tools/wine-tests.sh [--build-only]
 # Builds every test of the workspace for Windows and runs them under Wine, then runs the
 # program's self-test. Wine has no screen capture and no hardware encoder, so the self-test must
 # end by itself with exit code 1 and a complete report. Needs wine, xvfb, cargo-xwin and rustup.
@@ -26,11 +27,20 @@ aarch64 | arm64)
     ;;
 esac
 
+# The same Microsoft files as the fetch step of the job, which fetched only this machine's type.
+export XWIN_ARCH=${target%%-*}
+# shellcheck source=tools/xwin-env.sh
+. tools/xwin-env.sh
+
 # At least this many tests must run in each program. An empty run must not pass. A program that is
 # not listed still runs, but nothing says how many tests it must have.
 declare -A expected=([net]=53 [routes]=33 [session]=29 [protocol]=16 [tailremote]=24 [win]=19)
 # The program's own time limit, in seconds.
 limit=300
+
+# --build-only stops after the build, so that a job can save target/ before the tests run.
+build_only=false
+[ "${1:-}" = --build-only ] && build_only=true
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -42,6 +52,19 @@ cargo xwin --version
 wine --version 2>/dev/null
 rustup target add "$target"
 
+# net/test-crypto: Wine cannot make the DTLS certificate of str0m's Windows crypto.
+cargo xwin test --workspace --locked --features net/fake,net/test-crypto --target "$target" \
+    --profile quick --no-run 2>&1 | tee "$work/build.txt"
+mapfile -t programs < <(sed -n 's/^ *Executable .* (\(.*\))$/\1/p' "$work/build.txt")
+[ "${#programs[@]}" -gt 0 ] || {
+    echo "wine-tests: the build made no test programs" >&2
+    exit 1
+}
+if $build_only; then
+    echo "wine-tests: built ${#programs[@]} test programs"
+    exit 0
+fi
+
 # Wine makes its prefix on the first run. Say how long that takes and what it printed.
 export WINEDEBUG="${WINEDEBUG:-fixme-all}"
 start=$SECONDS
@@ -52,15 +75,6 @@ timeout 300 wineboot --init >"$work/wineboot.txt" 2>&1 || {
 }
 wineserver -w
 echo "wine prefix ready after $((SECONDS - start)) s"
-
-# net/test-crypto: Wine cannot make the DTLS certificate of str0m's Windows crypto.
-cargo xwin test --workspace --locked --features net/fake,net/test-crypto --target "$target" \
-    --profile quick --no-run 2>&1 | tee "$work/build.txt"
-mapfile -t programs < <(sed -n 's/^ *Executable .* (\(.*\))$/\1/p' "$work/build.txt")
-[ "${#programs[@]}" -gt 0 ] || {
-    echo "wine-tests: the build made no test programs" >&2
-    exit 1
-}
 
 # Runs one program under Wine. What it prints goes to the output file, what Wine says to the same
 # name with .err. Sets `seconds` and `code`.

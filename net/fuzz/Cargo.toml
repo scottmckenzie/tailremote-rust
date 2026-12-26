@@ -9,7 +9,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-net = { path = ".." }
+# The parser alone, see fuzz_targets/http.rs: depending on `net` would build str0m and its
+# crypto with the sanitizers, which takes far longer than the fuzzing.
+httparse = "1"
 
 # Its own workspace, so the main workspace and its stable toolchain skip it.
 [workspace]

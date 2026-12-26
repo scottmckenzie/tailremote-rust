@@ -7,6 +7,10 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 # Always x86-64, also on an ARM64 runner: that is what users run.
 target=x86_64-pc-windows-msvc
+# The same Microsoft files as the fetch step of the job, which fetched only these.
+export XWIN_ARCH=x86_64
+# shellcheck source=tools/xwin-env.sh
+. tools/xwin-env.sh
 limit=2097152
 exe=target/$target/release/tailremote.exe
 

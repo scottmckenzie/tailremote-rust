@@ -6,7 +6,6 @@ set -euo pipefail
 
 # Every download is pinned to a version and checked against the checksum of its machine's build.
 RUSTUP_VERSION=1.29.4
-XWIN_VERSION=0.25.0
 FUZZ_VERSION=0.13.2
 
 die() {
@@ -30,8 +29,6 @@ sha_of() { # tool
     case "$1-$arch" in
     rustup-x86_64) echo dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13 ;;
     rustup-aarch64) echo 62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125 ;;
-    xwin-x86_64) echo 0f09f9df77889309550cf868f38172b3adc103f6509078c1130c145fc3016a85 ;;
-    xwin-aarch64) echo 879a31f9ca6b6384a2ceb5f041265487d1e26bf73beb482e9b756ff52a8fe706 ;;
     esac
 }
 
@@ -82,14 +79,17 @@ rustup toolchain install --profile minimal
 rustup show active-toolchain
 
 if [ "$role" = windows ] || [ "$role" = wine ]; then
-    if [ "$(cargo xwin --version 2>/dev/null || true)" != "cargo-xwin-xwin $XWIN_VERSION" ]; then
-        tmp=$(mktemp -d)
-        file=cargo-xwin-v$XWIN_VERSION.$machine-unknown-linux-musl.tar.gz
-        download "https://github.com/rust-cross/cargo-xwin/releases/download/v$XWIN_VERSION/$file" \
-            "$tmp/$file" "$(sha_of xwin)"
-        mkdir -p "$bin"
-        tar -xzf "$tmp/$file" -C "$bin" cargo-xwin
-        rm -rf "$tmp"
+    # shellcheck source=tools/xwin-env.sh
+    . tools/xwin-env.sh
+    if [ "$(cargo xwin --version 2>/dev/null || true)" != "cargo-xwin-xwin $CARGO_XWIN_VERSION" ]; then
+        # Built here, not the prebuilt program of the release: that one is linked with musl, whose
+        # memory allocator makes it unpack Microsoft's files 8 times slower than a build against
+        # glibc (7 min 35 s against 56 s on 4 CPUs, most of it system time in mmap, munmap and
+        # futex). The jobs save the result, so this runs once per version.
+        echo "ci-setup: building cargo-xwin $CARGO_XWIN_VERSION"
+        start=$SECONDS
+        cargo install cargo-xwin --version "$CARGO_XWIN_VERSION" --locked
+        echo "ci-setup: built cargo-xwin after $((SECONDS - start)) s"
     fi
     cargo xwin --version
 fi
