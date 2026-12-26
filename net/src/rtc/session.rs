@@ -794,19 +794,32 @@ mod tests {
     fn waits_for_room_only_when_asked() {
         let mut link = Link::open(std::net::Ipv4Addr::LOCALHOST.into()).unwrap();
         let mut events = Events::with_capacity(8);
-        let mut woken = |link: &mut Link| {
-            let limit = Some(Duration::from_millis(50));
-            link.poll.poll(&mut events, limit).unwrap();
-            events.iter().any(|e| e.token() == SOCKET)
+        // On Windows `mio` re-arms a socket whose interest changed in two steps:
+        // the first `poll` after `reregister` returns at once and empty, and the
+        // next one brings the event. The session loop just polls again.
+        let mut woken = |link: &mut Link, within: Duration| {
+            let end = Instant::now() + within;
+            while let Some(left) = end.checked_duration_since(Instant::now()) {
+                link.poll.poll(&mut events, Some(left)).unwrap();
+                if events.iter().any(|e| e.token() == SOCKET) {
+                    return true;
+                }
+            }
+            false
         };
-        assert!(!woken(&mut link), "an idle socket must not wake the thread");
+        let quiet = Duration::from_millis(50);
+        let patient = Duration::from_secs(5);
+        assert!(
+            !woken(&mut link, quiet),
+            "an idle socket must not wake the thread"
+        );
         link.watch_writes(true).unwrap();
-        assert!(woken(&mut link), "there is room");
+        assert!(woken(&mut link, patient), "there is room");
         link.watch_writes(false).unwrap();
-        assert!(!woken(&mut link));
+        assert!(!woken(&mut link, quiet));
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         sender.send_to(b"x", link.address()).unwrap();
-        assert!(woken(&mut link), "a datagram is waiting");
+        assert!(woken(&mut link, patient), "a datagram is waiting");
     }
 
     #[test]

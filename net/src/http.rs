@@ -519,6 +519,7 @@ mod tests {
     use std::io::{Cursor, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     fn addr(p: u16) -> SocketAddr {
@@ -927,9 +928,27 @@ mod tests {
         let a = start(Duration::from_millis(300), echo());
         let mut c = client(a);
         let t = Instant::now();
+        // A browser reads while it sends. Reading only at the end loses the 408 on
+        // Windows (and Wine): the server has closed by then, and the reset that the
+        // next byte brings throws away what was received but not yet read.
+        let mut reader = c.try_clone().unwrap();
+        let answered = Arc::new(AtomicBool::new(false));
+        let reading = std::thread::spawn({
+            let answered = answered.clone();
+            move || {
+                let mut rest = Vec::new();
+                let mut buf = [0u8; 256];
+                // The server answers 408 and closes; read to the end of the stream.
+                while let Ok(n @ 1..) = reader.read(&mut buf) {
+                    rest.extend_from_slice(&buf[..n]);
+                    answered.store(true, Ordering::Relaxed);
+                }
+                rest
+            }
+        });
         let req = b"GET /slow HTTP/1.1\r\nHost: x\r\nX-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n";
         for b in req {
-            if c.write_all(&[*b]).is_err() {
+            if answered.load(Ordering::Relaxed) || c.write_all(&[*b]).is_err() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -937,9 +956,7 @@ mod tests {
                 break;
             }
         }
-        // The server answers 408 and closes; read to the end of the stream.
-        let mut rest = Vec::new();
-        let _ = c.read_to_end(&mut rest);
+        let rest = reading.join().unwrap();
         assert!(
             String::from_utf8_lossy(&rest).starts_with("HTTP/1.1 408"),
             "{rest:?}"

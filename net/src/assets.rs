@@ -91,7 +91,14 @@ mod tests {
                 if p.is_dir() {
                     walk(&p, base, n);
                 } else {
-                    let url = format!("/{}", p.strip_prefix(base).unwrap().to_str().unwrap());
+                    // Joined by hand: Windows paths use `\`, URLs never do.
+                    let url = p
+                        .strip_prefix(base)
+                        .unwrap()
+                        .iter()
+                        .fold(String::new(), |url, part| {
+                            url + "/" + part.to_str().unwrap()
+                        });
                     assert_eq!(
                         unzip(asset(&url).unwrap()),
                         std::fs::read(&p).unwrap(),

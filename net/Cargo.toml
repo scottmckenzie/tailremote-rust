@@ -7,6 +7,9 @@ license.workspace = true
 [features]
 # A looping test video in place of Windows capture. Test builds only.
 fake = []
+# Tests on Windows use `rust-crypto`, which str0m prefers when both are on. Wine
+# cannot make `wincrypto`'s certificate. Never for the shipped program: tools/size.sh checks.
+test-crypto = ["str0m/rust-crypto"]
 
 [dependencies]
 protocol = { path = "../protocol" }

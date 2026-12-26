@@ -1,0 +1,134 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push replaces the run that is still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: '1'
+
+# Every job runs one tools/ script that can also be run by hand on a Debian machine, or one cargo
+# command. tools/ci-setup.sh installs what the job needs, with pinned versions and checksums.
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: machine
+        run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ steps.machine.outputs.arch }}-
+      - run: tools/ci-setup.sh test
+      - name: Format
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path protocol/fuzz/Cargo.toml --check
+          cargo fmt --manifest-path net/fuzz/Cargo.toml --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --features net/fake --locked -- -D warnings
+      - name: Rust tests
+        run: cargo test --workspace --features net/fake --locked
+      - name: Client tests
+        run: node --test tests/*.test.mjs
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: machine
+        run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-fuzz
+          # The version of cargo-fuzz is in tools/ci-setup.sh. Change this name with it.
+          key: fuzz-cargo-fuzz-0.13.2-${{ steps.machine.outputs.arch }}-${{ hashFiles('protocol/fuzz/Cargo.lock', 'net/fuzz/Cargo.lock') }}
+          restore-keys: fuzz-cargo-fuzz-0.13.2-${{ steps.machine.outputs.arch }}-
+      - run: tools/ci-setup.sh fuzz
+      - run: tools/fuzz.sh
+
+  windows:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: machine
+        run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ steps.machine.outputs.arch }}-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/cargo-xwin
+          # Microsoft's headers and libraries, fetched by cargo-xwin. Its version is in
+          # tools/ci-setup.sh. Change this name with it.
+          key: xwin-windows-0.25.0-${{ steps.machine.outputs.arch }}
+      - run: tools/ci-setup.sh windows
+      - name: Clippy for Windows
+        run: cargo xwin clippy --workspace --locked --target x86_64-pc-windows-msvc -- -D warnings
+      - name: Release build, size and imports
+        run: tools/size.sh
+      - name: Upload the program
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tailremote-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/tailremote.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  wine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: machine
+        run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ steps.machine.outputs.arch }}-
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/cargo-xwin
+          key: xwin-wine-0.25.0-${{ steps.machine.outputs.arch }}
+      - run: tools/ci-setup.sh wine
+      - name: Windows tests and self-test under Wine
+        run: tools/wine-tests.sh
