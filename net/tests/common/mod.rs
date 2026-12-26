@@ -1,5 +1,8 @@
 //! A second `str0m` peer that plays the browser's part, shared by the test files.
 #![allow(dead_code)]
+mod patience;
+
+pub use patience::PATIENCE;
 use protocol::media::VideoCodec;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
@@ -136,6 +139,9 @@ impl Viewer {
                 // How `str0m` reports a host that hangs up before the data
                 // channels are ready.
                 Err(RtcError::Sctp(_)) => return Instant::now(),
+                // The same once they are ready, if the viewer had something to send just then. The
+                // next poll says `Closed`.
+                Err(RtcError::Dtls(e)) if e.to_string().ends_with("connection closed") => continue,
                 output => output.unwrap(),
             };
             match output {
@@ -173,23 +179,18 @@ impl Viewer {
 
     /// Runs until both channels are open and some video has arrived.
     pub fn settle(&mut self) {
-        let ready = self.run_until(3000 * MS, |v| v.open.len() == 2 && !v.frames.is_empty());
-        assert!(ready, "no video within 3 s");
+        let ready = self.run_until(PATIENCE, |v| v.open.len() == 2 && !v.frames.is_empty());
+        assert!(ready, "no video");
     }
 
-    /// Runs until the last frame is about 10 after a keyframe, so that the next
-    /// one in the video is still 800 ms away.
-    pub fn settle_after_keyframe(&mut self) {
-        self.settle();
-        let ok = self.run_until(2500 * MS, |v| {
-            let last_key = v.frames.iter().rposition(|f| f.is_keyframe());
-            last_key.is_some_and(|i| (10..=20).contains(&(v.frames.len() - i)))
-        });
-        assert!(ok, "no quiet spot after a keyframe");
+    /// Runs until `count` more frames have arrived.
+    pub fn play(&mut self, count: usize) {
+        let wanted = self.frames.len() + count;
+        let arrived = self.run_until(PATIENCE, |v| v.frames.len() >= wanted);
+        assert!(arrived, "{} of {wanted} frames", self.frames.len());
     }
 
-    pub fn keyframe_within(&mut self, limit: Duration) -> bool {
-        let seen = self.frames.len();
-        self.run_until(limit, |v| v.frames[seen..].iter().any(|f| f.is_keyframe()))
+    pub fn keyframes(&self) -> usize {
+        self.frames.iter().filter(|f| f.is_keyframe()).count()
     }
 }

@@ -758,6 +758,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patience::PATIENCE;
     use std::io::ErrorKind::*;
 
     #[test]
@@ -807,19 +808,19 @@ mod tests {
             }
             false
         };
+        // Nothing may happen in this time. A slow machine cannot make that fail.
         let quiet = Duration::from_millis(50);
-        let patient = Duration::from_secs(5);
         assert!(
             !woken(&mut link, quiet),
             "an idle socket must not wake the thread"
         );
         link.watch_writes(true).unwrap();
-        assert!(woken(&mut link, patient), "there is room");
+        assert!(woken(&mut link, PATIENCE), "there is room");
         link.watch_writes(false).unwrap();
         assert!(!woken(&mut link, quiet));
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         sender.send_to(b"x", link.address()).unwrap();
-        assert!(woken(&mut link, patient), "a datagram is waiting");
+        assert!(woken(&mut link, PATIENCE), "a datagram is waiting");
     }
 
     #[test]

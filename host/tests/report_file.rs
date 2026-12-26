@@ -3,7 +3,7 @@
 #[path = "../../net/tests/common/mod.rs"]
 mod common;
 
-use common::Viewer;
+use common::{PATIENCE, Viewer};
 use protocol::media::VideoCodec;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -19,9 +19,7 @@ fn http(
     body: &str,
 ) -> (String, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
     let mut head = format!("{method} {target} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n");
     if let Some(c) = cookie {
         head.push_str(&format!("Cookie: {c}\r\n"));
@@ -41,6 +39,15 @@ fn report_lines(path: &std::path::Path) -> Vec<String> {
         .lines()
         .map(str::to_owned)
         .collect()
+}
+
+/// The frame count that follows `label` in a report line.
+fn frames_after(line: &str, label: &str) -> usize {
+    line.split(label)
+        .nth(1)
+        .and_then(|r| r.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .expect("a frame count")
 }
 
 /// Stops the program and removes its folder, also when the test fails.
@@ -118,7 +125,7 @@ fn a_real_session_writes_interim_and_final_lines() {
     // One 5 s line is due after about 5 s; the program looks once a second.
     let start = Instant::now();
     let mut interim = vec![];
-    while interim.is_empty() && start.elapsed() < Duration::from_secs(9) {
+    while interim.is_empty() && start.elapsed() < PATIENCE {
         viewer.run_for(Duration::from_millis(500));
         interim = report_lines(&report)
             .into_iter()
@@ -139,15 +146,11 @@ fn a_real_session_writes_interim_and_final_lines() {
         "{line}"
     );
     assert!(line.contains("| last interval: "), "{line}");
-    let frames: u64 = line
-        .split(" so far, ")
-        .nth(1)
-        .and_then(|r| r.split(' ').next())
-        .and_then(|n| n.parse().ok())
-        .expect("a frame count");
-    assert!(frames > 100, "{line}");
+    let frames = frames_after(line, " s so far, ");
+    assert!(frames > 0, "{line}");
 
     // Ending the session writes one final line.
+    assert!(viewer.run_until(PATIENCE, |v| v.frames.len() > 100));
     let id = answer["sessionID"].as_str().unwrap();
     http(
         port,
@@ -158,7 +161,7 @@ fn a_real_session_writes_interim_and_final_lines() {
     );
     let start = Instant::now();
     let mut ended = vec![];
-    while ended.is_empty() && start.elapsed() < Duration::from_secs(4) {
+    while ended.is_empty() && start.elapsed() < PATIENCE {
         std::thread::sleep(Duration::from_millis(200));
         ended = report_lines(&report)
             .into_iter()
@@ -166,6 +169,10 @@ fn a_real_session_writes_interim_and_final_lines() {
             .collect();
     }
     assert_eq!(ended.len(), 1, "{:?}", report_lines(&report));
+    // The whole session: every frame that arrived, and those of the interim line.
+    let total = frames_after(&ended[0], " s, ");
+    assert!(total >= viewer.frames.len(), "{}", ended[0]);
+    assert!(total >= frames, "{}", ended[0]);
 
     let lines = report_lines(&report);
     // Shown with `--nocapture`.

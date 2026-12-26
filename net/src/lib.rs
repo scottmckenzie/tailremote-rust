@@ -15,3 +15,7 @@ pub use fake::FakePlatform;
 pub use http::{HttpError, Request, Response, read_request, serve};
 pub use routes::{Router, SessionReport, router};
 pub use rtc::{DelayReport, Percentiles, SessionConfig, SessionHandle};
+
+#[cfg(test)]
+#[path = "../tests/common/patience.rs"]
+mod patience;

@@ -516,6 +516,7 @@ fn serve_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patience::PATIENCE;
     use std::io::{Cursor, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::Arc;
@@ -773,6 +774,9 @@ mod tests {
 
     // ---- serve ----
 
+    // For servers that must not close a connection for being idle while a client waits.
+    const LONG_IDLE: Duration = PATIENCE.saturating_mul(2);
+
     fn start(
         idle: Duration,
         handler: Arc<dyn Fn(&Request) -> Response + Send + Sync>,
@@ -794,7 +798,7 @@ mod tests {
 
     fn client(a: SocketAddr) -> TcpStream {
         let s = TcpStream::connect(a).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_read_timeout(Some(PATIENCE)).unwrap();
         s
     }
 
@@ -821,14 +825,23 @@ mod tests {
         (head, String::from_utf8(body).unwrap())
     }
 
+    // Waits for the server to close or reset the connection. Giving up is not that.
     fn is_closed(s: &mut TcpStream) -> bool {
         let mut b = [0u8; 1];
-        matches!(s.read(&mut b), Ok(0) | Err(_))
+        says_closed(&s.read(&mut b))
+    }
+
+    fn says_closed(read: &io::Result<usize>) -> bool {
+        use io::ErrorKind::{TimedOut, WouldBlock};
+        match read {
+            Ok(n) => *n == 0,
+            Err(e) => !matches!(e.kind(), WouldBlock | TimedOut),
+        }
     }
 
     #[test]
     fn serves_many_requests_on_one_connection_with_local_addr() {
-        let a = start(Duration::from_secs(5), echo());
+        let a = start(LONG_IDLE, echo());
         let mut c = client(a);
         for p in ["/one", "/two"] {
             c.write_all(format!("GET {p} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
@@ -846,7 +859,7 @@ mod tests {
 
     #[test]
     fn http10_gets_one_response_then_close() {
-        let a = start(Duration::from_secs(5), echo());
+        let a = start(LONG_IDLE, echo());
         let mut c = client(a);
         c.write_all(b"GET /x HTTP/1.0\r\n\r\n").unwrap();
         read_response(&mut c);
@@ -855,7 +868,7 @@ mod tests {
 
     #[test]
     fn errors_are_answered_then_closed() {
-        let a = start(Duration::from_secs(5), echo());
+        let a = start(LONG_IDLE, echo());
         let mut c = client(a);
         c.write_all(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
             .unwrap();
@@ -866,7 +879,7 @@ mod tests {
 
     #[test]
     fn head_request_has_no_body() {
-        let a = start(Duration::from_secs(5), echo());
+        let a = start(LONG_IDLE, echo());
         let mut c = client(a);
         c.write_all(b"HEAD /h HTTP/1.1\r\n\r\n").unwrap();
         let mut buf = Vec::new();
@@ -883,21 +896,19 @@ mod tests {
 
     #[test]
     fn thirty_third_connection_is_closed_at_once() {
-        let a = start(Duration::from_secs(30), echo());
-        let mut held: Vec<TcpStream> = (0..32).map(|_| TcpStream::connect(a).unwrap()).collect();
+        let a = start(LONG_IDLE, echo());
+        let mut held: Vec<TcpStream> = (0..32).map(|_| client(a)).collect();
         // Make sure all 32 are really accepted: each answers a request.
         for c in &mut held {
-            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             c.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
             read_response(c);
         }
+        // A server that let it wait would close it only after `LONG_IDLE`.
         let mut extra = client(a);
-        let t = Instant::now();
         assert!(is_closed(&mut extra));
-        assert!(t.elapsed() < Duration::from_secs(2));
         // Freeing a slot lets a new connection in.
         drop(held.pop());
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         loop {
             let mut c = client(a);
             c.write_all(b"GET /ok HTTP/1.1\r\n\r\n").unwrap();
@@ -913,21 +924,22 @@ mod tests {
     #[test]
     fn silent_connection_closes_after_idle() {
         let a = start(Duration::from_millis(200), echo());
-        let mut c = client(a);
+        // Taken first, because the server may accept before `client` returns.
         let t = Instant::now();
+        let mut c = client(a);
         assert!(is_closed(&mut c));
+        // Not at once. Timers may be a little early.
         let e = t.elapsed();
-        assert!(
-            e >= Duration::from_millis(150) && e < Duration::from_secs(3),
-            "{e:?}"
-        );
+        assert!(e >= Duration::from_millis(150), "{e:?}");
     }
 
     #[test]
     fn slow_drip_request_cannot_outlive_idle() {
-        let a = start(Duration::from_millis(300), echo());
-        let mut c = client(a);
-        let t = Instant::now();
+        let req = b"GET /slow HTTP/1.1\r\nHost: x\r\nX-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n";
+        // The first byte is there before the server is. A connection without one gets no answer.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = client(l.local_addr().unwrap());
+        c.write_all(&req[..1]).unwrap();
         // A browser reads while it sends. Reading only at the end loses the 408 on
         // Windows (and Wine): the server has closed by then, and the reset that the
         // next byte brings throws away what was received but not yet read.
@@ -939,36 +951,38 @@ mod tests {
                 let mut rest = Vec::new();
                 let mut buf = [0u8; 256];
                 // The server answers 408 and closes; read to the end of the stream.
-                while let Ok(n @ 1..) = reader.read(&mut buf) {
-                    rest.extend_from_slice(&buf[..n]);
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(n @ 1..) => rest.extend_from_slice(&buf[..n]),
+                        end => return (rest, says_closed(&end)),
+                    }
                     answered.store(true, Ordering::Relaxed);
                 }
-                rest
             }
         });
-        let req = b"GET /slow HTTP/1.1\r\nHost: x\r\nX-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n";
-        for b in req {
+        std::thread::spawn(move || serve(l, Duration::from_millis(300), echo()));
+        // Sending all of it takes at least 1.9 s. A server that is too patient then answers 200.
+        for b in &req[1..] {
             if answered.load(Ordering::Relaxed) || c.write_all(&[*b]).is_err() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
-            if t.elapsed() > Duration::from_secs(4) {
-                break;
-            }
         }
-        let rest = reading.join().unwrap();
+        let (rest, closed) = reading.join().unwrap();
         assert!(
             String::from_utf8_lossy(&rest).starts_with("HTTP/1.1 408"),
             "{rest:?}"
         );
-        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        assert!(closed);
     }
 
     #[test]
     fn idle_applies_between_requests() {
-        let a = start(Duration::from_millis(300), echo());
-        let mut c = client(a);
+        // The request is there before the server is, or a slow client could be the idle one.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = client(l.local_addr().unwrap());
         c.write_all(b"GET /a HTTP/1.1\r\n\r\n").unwrap();
+        std::thread::spawn(move || serve(l, Duration::from_millis(300), echo()));
         read_response(&mut c);
         assert!(is_closed(&mut c));
     }
@@ -981,7 +995,7 @@ mod tests {
             }
             Response::json(200, "{}".into())
         });
-        let a = start(Duration::from_secs(5), h);
+        let a = start(LONG_IDLE, h);
         // More panics than slots: any leak would show up as a refused connection.
         for _ in 0..40 {
             let mut c = client(a);
@@ -1013,8 +1027,8 @@ mod tests {
         let mut refused = client(a);
         assert!(is_closed(&mut refused));
 
-        // Once the write gives up the slot comes back; bounded wait, no fixed sleep.
-        let start = Instant::now();
+        // Once the write gives up the slot comes back.
+        let deadline = Instant::now() + PATIENCE;
         loop {
             let mut c = client(a);
             c.write_all(b"GET /tiny HTTP/1.1\r\nConnection: close\r\n\r\n")
@@ -1023,7 +1037,7 @@ mod tests {
             if matches!(c.read(&mut b), Ok(1)) {
                 break;
             }
-            assert!(start.elapsed() < Duration::from_secs(4), "slot never freed");
+            assert!(Instant::now() < deadline, "slot never freed");
             std::thread::sleep(Duration::from_millis(50));
         }
         // The stalled client was cut off mid-body, not left to finish.

@@ -1,7 +1,7 @@
 //! The endpoints, called directly and once through a real socket.
 mod common;
 
-use common::{MS, Viewer};
+use common::{MS, PATIENCE, Viewer};
 use net::http::serve;
 use net::{Auth, FakePlatform, Request, Response, Router, SessionReport, router};
 use protocol::api::{stats_json, status_json};
@@ -424,7 +424,7 @@ fn another_client_replaces_the_session_and_tells_it() {
     let (mut old_viewer, old) = rig.open(&cookie, "phone");
     old_viewer.settle();
     let (_new_viewer, new) = rig.open(&cookie, "laptop");
-    assert!(old_viewer.run_until(2000 * MS, |v| !v.texts.is_empty()));
+    assert!(old_viewer.run_until(PATIENCE, |v| !v.texts.is_empty()));
     assert_eq!(old_viewer.texts, ["session-replaced"]);
     assert_closed(&rig.stats(&cookie, &old));
     assert_eq!(rig.stats(&cookie, &new).status, 200);
@@ -437,7 +437,7 @@ fn an_empty_client_id_is_never_the_same() {
     let (mut old_viewer, old) = rig.open(&cookie, "");
     old_viewer.settle();
     let (_new_viewer, _new) = rig.open(&cookie, "");
-    assert!(old_viewer.run_until(2000 * MS, |v| !v.texts.is_empty()));
+    assert!(old_viewer.run_until(PATIENCE, |v| !v.texts.is_empty()));
     assert_eq!(old_viewer.texts, ["session-replaced"]);
     assert_closed(&rig.stats(&cookie, &old));
 }
@@ -451,8 +451,8 @@ fn the_same_client_replaces_the_session_without_a_word() {
     let (_new_viewer, new) = rig.open(&cookie, "phone");
     assert_closed(&rig.stats(&cookie, &old));
     assert_eq!(rig.stats(&cookie, &new).status, 200);
-    // Nothing is said to the old viewer.
-    old_viewer.run_for(500 * MS);
+    // Nothing is said to the old viewer before the host hangs up.
+    assert!(old_viewer.run_until(PATIENCE, |v| v.host_hung_up));
     assert!(old_viewer.texts.is_empty(), "{:?}", old_viewer.texts);
 }
 
@@ -539,8 +539,10 @@ fn stats_follow_the_stream_route() {
     assert!(lowered, "{}", text(&rig.stats(&cookie, &id)));
 }
 
+/// The router's own viewer timeout is shorter than this wait, so a session that ends here may
+/// have ended for that. `session.rs` shows that it ends when the viewer hangs up.
 fn wait_until(mut done: impl FnMut() -> bool) -> bool {
-    let end = std::time::Instant::now() + Duration::from_secs(3);
+    let end = std::time::Instant::now() + PATIENCE;
     while !done() {
         if std::time::Instant::now() >= end {
             return false;
@@ -651,7 +653,7 @@ fn delete_ends_the_session() {
     assert_eq!(find(&reports, &id).len(), 1);
     assert!(!find(&reports, &id)[0].alive);
     // The viewer sees the host hang up.
-    assert!(viewer.run_until(2000 * MS, |v| v.host_hung_up));
+    assert!(viewer.run_until(PATIENCE, |v| v.host_hung_up));
     // A second delete finds nothing.
     assert_closed(&rig.session(&cookie, "DELETE", &id, "", Value::Null));
 }
@@ -896,7 +898,7 @@ fn stats_do_not_wait_for_an_offer_being_set_up() {
             let status = rig.call("GET", "/api/status", &cookie, Value::Null).status;
             done.send((stats, reports, status)).unwrap();
         });
-        let result = finished.recv_timeout(Duration::from_secs(3));
+        let result = finished.recv_timeout(PATIENCE);
         gated.shut.store(false, Ordering::SeqCst);
         assert_eq!(result.expect("stats waited for the offer"), (200, 1, 200));
         probe.join().unwrap();
@@ -948,9 +950,7 @@ fn http(
     body: &str,
 ) -> (u16, Vec<(String, String)>, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
     let mut head = format!("{method} {target} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n");
     if let Some(c) = cookie {
         head.push_str(&format!("Cookie: {c}\r\n"));
@@ -986,11 +986,7 @@ fn a_viewer_connects_through_the_http_server() {
     {
         let router = router.clone();
         std::thread::spawn(move || {
-            serve(
-                listener,
-                Duration::from_secs(5),
-                Arc::new(move |r| router.handle(r)),
-            );
+            serve(listener, PATIENCE, Arc::new(move |r| router.handle(r)));
         });
     }
 
@@ -1039,7 +1035,7 @@ fn a_viewer_connects_through_the_http_server() {
     let target = format!("/api/sessions/{}", answer["sessionID"].as_str().unwrap());
     let (status, _, _) = http(addr, "DELETE", &target, Some(&cookie), "");
     assert_eq!(status, 200);
-    assert!(viewer.run_until(2000 * MS, |v| v.host_hung_up));
+    assert!(viewer.run_until(PATIENCE, |v| v.host_hung_up));
 }
 
 // ---- Exactly-once reports

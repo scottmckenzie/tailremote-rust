@@ -34,7 +34,7 @@ export XWIN_ARCH=${target%%-*}
 
 # At least this many tests must run in each program. An empty run must not pass. A program that is
 # not listed still runs, but nothing says how many tests it must have.
-declare -A expected=([net]=53 [routes]=33 [session]=29 [protocol]=16 [tailremote]=24 [win]=19)
+declare -A expected=([net]=53 [routes]=33 [session]=30 [protocol]=16 [tailremote]=24 [win]=19)
 # The program's own time limit, in seconds.
 limit=300
 
@@ -78,12 +78,16 @@ echo "wine prefix ready after $((SECONDS - start)) s"
 
 # Runs one program under Wine. What it prints goes to the output file, what Wine says to the same
 # name with .err. Sets `seconds` and `code`.
+# The code comes from cmd, which asks Windows for it. The one that Linux gets is sometimes wrong when
+# other threads start or stop while the program ends: 0 instead of 1, or a crash in Wine after the
+# last test.
 run_wine() { # output file, time limit, program, arguments...
-    local out=$1 secs=$2 began ms
-    shift 2
+    local out=$1 secs=$2 command="${3//\//\\}" began ms
+    shift 3
     began=$(date +%s%N)
     code=0
-    timeout "$secs" wine "$@" >"$out" 2>"$out.err" || code=$?
+    timeout "$secs" wine cmd /v:on /c "$command $* & exit !errorlevel!" \
+        >"$out" 2>"$out.err" || code=$?
     ms=$((($(date +%s%N) - began) / 1000000))
     seconds=$((ms / 1000)).$((ms % 1000 / 100))
 }
