@@ -156,45 +156,39 @@ impl Method {
 /// How long a capture may take to give its first picture. Even a still desktop gives one.
 pub const FIRST_PICTURE: Duration = Duration::from_secs(2);
 
+impl CaptureChoice {
+    /// The best first.
+    pub fn methods(self) -> &'static [Method] {
+        match self {
+            CaptureChoice::Auto => &[Method::Wgc, Method::Dxgi],
+            CaptureChoice::Wgc => &[Method::Wgc],
+            CaptureChoice::Dxgi => &[Method::Dxgi],
+        }
+    }
+}
+
 /// Which way of capturing to open next.
 pub struct CaptureOrder {
-    choice: CaptureChoice,
-    method: Method,
-    /// The other way was opened too.
-    changed: bool,
+    order: Vec<Method>,
+    failures: usize,
 }
 
 impl CaptureOrder {
-    /// `known` is the way that `Auto` should begin with, if an earlier stream found that out.
-    pub fn new(choice: CaptureChoice, known: Option<Method>) -> Self {
-        let method = match choice {
-            CaptureChoice::Auto => known.unwrap_or(Method::Wgc),
-            CaptureChoice::Wgc => Method::Wgc,
-            CaptureChoice::Dxgi => Method::Dxgi,
-        };
-        Self {
-            choice,
-            method,
-            changed: false,
-        }
+    /// `order` is never empty.
+    pub fn new(order: Vec<Method>) -> Self {
+        Self { order, failures: 0 }
     }
 
     pub fn method(&self) -> Method {
-        self.method
+        self.order[self.failures % self.order.len()]
     }
 
     /// Call when the method did not start or gave no picture. It can also fail for a reason that
     /// hits both, such as a display that is just being switched off, so `Auto` goes back and
     /// forth. True when the other way has not been tried yet.
     pub fn failed(&mut self) -> bool {
-        if self.choice != CaptureChoice::Auto {
-            return false;
-        }
-        self.method = match self.method {
-            Method::Wgc => Method::Dxgi,
-            Method::Dxgi => Method::Wgc,
-        };
-        !std::mem::replace(&mut self.changed, true)
+        self.failures += 1;
+        self.failures < self.order.len()
     }
 }
 
@@ -206,191 +200,204 @@ pub struct Hardware {
     pub all: String,
 }
 
+/// An encoder as it can be opened. Windows has one in software for H.264 only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncoderKind {
+    pub codec: VideoCodec,
+    pub software: bool,
+}
+
+/// What a stream can do in more than one way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Capture(Method),
+    Encoder(EncoderKind),
+}
+
+impl From<Method> for Way {
+    fn from(method: Method) -> Self {
+        Way::Capture(method)
+    }
+}
+
+impl From<EncoderKind> for Way {
+    fn from(kind: EncoderKind) -> Self {
+        Way::Encoder(kind)
+    }
+}
+
 /// How long a failure is remembered.
 const REMEMBERED: Duration = Duration::from_secs(5 * 60);
 
-/// What failed a short while ago. A viewer without a picture connects anew after a few seconds
-/// and gives up after three times, and every connection is a new stream. So a stream must not
-/// lose time again with what an earlier one has found out.
+/// What failed a short while ago. A viewer without a picture connects anew after 4, 6 and 8
+/// seconds and then gives up, and every connection is a new stream, which must not lose the same
+/// time again. The rules, for encoders and ways of capturing alike:
 ///
-/// But the reason may pass: another program had the encoder, or a display took long to wake up.
-/// So each failure is forgotten after a while, and the next stream tries the better way again. A
-/// different display or card can make everything work and clears it all.
+/// - What fails before its first picture is remembered. So is an encoder that is still not open
+///   after `STALL_TIME`: the stream that waits for it may never return to say so.
+/// - What is remembered is tried last, and what failed the longest ago is the first of that. So
+///   no stream gives up before it has tried everything, and each connection begins with
+///   something else than the one before.
+/// - It is forgotten after `REMEMBERED` and when a display or card changes, because the reason may
+///   be gone by then: another program had the encoder, for example. An encoder also when it gives
+///   a picture, which it can if some viewer plays nothing else.
+/// - Not remembered is a capture that fails while the display may still be waking up.
+///
+/// A stream asks once, when it starts. What others find out later does not disturb it.
 #[derive(Default)]
 pub struct Known {
-    all: String,
-    cards: Vec<(String, Card)>,
+    /// `Hardware::all`.
+    parts: String,
+    failures: Vec<Failure>,
+    /// Encoders that are being opened, each as the failure that it will be if that does not end.
+    opening: Vec<Failure>,
 }
 
-/// What is known about one graphics card.
-#[derive(Default)]
-struct Card {
-    /// The way of capturing to begin with, because the other one failed.
-    capture: Option<Failure<Method>>,
-    /// Hardware encoders that have given a picture.
-    good: Vec<VideoCodec>,
-    /// Hardware encoders that failed and have never given one.
-    bad: Vec<Failure<VideoCodec>>,
-}
-
-struct Failure<T> {
-    what: T,
+struct Failure {
+    /// The graphics card. Another one has other encoders.
+    card: String,
+    way: Way,
     reason: String,
     at: Instant,
 }
 
-impl<T> Failure<T> {
-    fn new(what: T, reason: &str, at: Instant) -> Self {
-        Self {
-            what,
-            reason: reason.into(),
-            at,
-        }
-    }
-
-    fn counts(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.at) < REMEMBERED
-    }
-}
-
 impl Known {
-    /// Call when a stream starts. What is forgotten here does not disturb the streams that run.
+    /// Call when a stream starts.
     pub fn check(&mut self, hardware: &Hardware, now: Instant) {
-        if self.all != hardware.all {
-            self.all.clone_from(&hardware.all);
-            self.cards.clear();
+        if self.parts != hardware.all {
+            *self = Self {
+                parts: hardware.all.clone(),
+                ..Self::default()
+            };
         }
-        for (_, card) in &mut self.cards {
-            card.capture.take_if(|f| !f.counts(now));
-            card.bad.retain(|f| f.counts(now));
+        let age = |f: &Failure| now.saturating_duration_since(f.at);
+        for hangs in self.opening.extract_if(.., |f| age(f) >= STALL_TIME) {
+            self.failures.retain(|f| !f.is(&hangs.card, hangs.way));
+            self.failures.push(hangs);
         }
+        self.failures.retain(|f| age(f) < REMEMBERED);
     }
 
-    pub fn capture(&self, card: &str) -> Option<Method> {
-        self.card(card)?.capture.as_ref().map(|f| f.what)
+    /// `ways`, the best of them first, in the order in which to try them. If that does not begin
+    /// with the best one, also when and why the last of the better ones failed.
+    pub fn order<T: Copy + Into<Way>>(
+        &self,
+        card: &str,
+        ways: &[T],
+    ) -> (Vec<T>, Option<(Instant, &str)>) {
+        let failure = |way: &T| self.failures.iter().find(|f| f.is(card, (*way).into()));
+        let mut order = ways.to_vec();
+        order.sort_by_key(|way| failure(way).map(|f| f.at));
+        let first = order.first().map(|way| (*way).into());
+        let better = ways.iter().take_while(|way| Some((**way).into()) != first);
+        let last = better.filter_map(failure).max_by_key(|f| f.at);
+        (order, last.map(|f| (f.at, f.reason.as_str())))
     }
 
-    pub fn bad_encoders(&self, card: &str) -> Vec<VideoCodec> {
-        self.card(card)
-            .map_or(Vec::new(), |c| c.bad.iter().map(|f| f.what).collect())
-    }
-
-    /// Why something is passed over on this card. Empty when nothing is.
-    pub fn reason(&self, card: &str) -> &str {
-        let Some(card) = self.card(card) else {
-            return "";
-        };
-        let capture = card.capture.iter().filter(|f| f.what == Method::Dxgi);
-        let capture = capture.map(|f| (f.at, &f.reason));
-        capture
-            .chain(card.bad.iter().map(|f| (f.at, &f.reason)))
-            .max_by_key(|(at, _)| *at)
-            .map_or("", |(_, reason)| reason)
-    }
-
-    /// `next` is the way of capturing that is tried now.
-    pub fn capture_failed(&mut self, card: &str, next: Method, reason: &str, now: Instant) {
-        self.card_mut(card).capture = Some(Failure::new(next, reason, now));
-    }
-
-    /// A hardware encoder gave its first picture.
-    pub fn encoder_worked(&mut self, card: &str, codec: VideoCodec) {
-        let card = self.card_mut(card);
-        card.bad.retain(|f| f.what != codec);
-        if !card.good.contains(&codec) {
-            card.good.push(codec);
-        }
-    }
-
-    /// A hardware encoder failed before it gave a picture. If it gave one in an earlier stream,
-    /// something else may be using it now, which passes.
-    pub fn encoder_failed(&mut self, card: &str, codec: VideoCodec, reason: &str, now: Instant) {
-        let card = self.card_mut(card);
-        if !card.good.contains(&codec) {
-            card.bad.retain(|f| f.what != codec);
-            card.bad.push(Failure::new(codec, reason, now));
-        }
-    }
-
-    fn card(&self, name: &str) -> Option<&Card> {
-        self.cards.iter().find(|(n, _)| n == name).map(|(_, c)| c)
-    }
-
-    fn card_mut(&mut self, name: &str) -> &mut Card {
-        let place = self.cards.iter().position(|(n, _)| n == name);
-        let place = place.unwrap_or_else(|| {
-            self.cards.push((name.into(), Card::default()));
-            self.cards.len() - 1
+    pub fn failed(&mut self, card: &str, way: impl Into<Way>, reason: &str, now: Instant) {
+        let way = way.into();
+        self.failures.retain(|f| !f.is(card, way));
+        self.failures.push(Failure {
+            card: card.into(),
+            way,
+            reason: reason.into(),
+            at: now,
         });
-        &mut self.cards[place].1
+    }
+
+    /// The encoder gave its first picture.
+    pub fn worked(&mut self, card: &str, kind: EncoderKind) {
+        self.failures.retain(|f| !f.is(card, kind.into()));
+    }
+
+    /// Call before an encoder is opened, and `opened` with the same time as soon as that has
+    /// returned, whatever came of it.
+    pub fn opening(&mut self, card: &str, kind: EncoderKind, now: Instant) {
+        self.opening.push(Failure {
+            card: card.into(),
+            way: kind.into(),
+            reason: "opening the encoder took too long".into(),
+            at: now,
+        });
+    }
+
+    pub fn opened(&mut self, card: &str, kind: EncoderKind, since: Instant) {
+        self.opening
+            .retain(|f| !(f.is(card, kind.into()) && f.at == since));
     }
 }
 
-/// Which encoder to open next: the way down that `next_recovery` describes.
+impl Failure {
+    fn is(&self, card: &str, way: Way) -> bool {
+        self.card == card && self.way == way
+    }
+}
+
+/// The encoders for a viewer, the best first: the way down that `next_recovery` describes.
+pub fn encoders_for(codec: VideoCodec, fallback: Option<VideoCodec>) -> Vec<EncoderKind> {
+    let (mut kind, mut fallback) = (
+        EncoderKind {
+            codec,
+            software: false,
+        },
+        fallback,
+    );
+    let mut all = vec![kind];
+    loop {
+        let failures = if kind.software { 3 } else { 2 };
+        match next_recovery(kind.codec, failures, fallback) {
+            Recovery::Restart(codec) => (kind.codec, fallback) = (codec, None),
+            Recovery::Software => kind.software = true,
+            Recovery::GiveUp => return all,
+        }
+        all.push(kind);
+    }
+}
+
+/// Which encoder to open next.
 pub struct EncoderSteps {
-    codec: VideoCodec,
-    software: bool,
-    failures: u32,
-    fallback: Option<VideoCodec>,
-    /// Formats whose hardware encoder is known not to work.
-    bad: Vec<VideoCodec>,
+    order: Vec<EncoderKind>,
+    place: usize,
+    /// The present one has had its second try.
+    repeated: bool,
 }
 
 impl EncoderSteps {
-    pub fn new(codec: VideoCodec, fallback: Option<VideoCodec>, bad: Vec<VideoCodec>) -> Self {
-        let mut steps = Self {
-            codec,
-            software: false,
-            failures: 0,
-            fallback,
-            bad,
-        };
-        // When this viewer can play nothing else, it is worth another try.
-        if steps.is_bad() && !steps.failed(false) {
-            steps.failures = 0;
+    /// `order` is never empty.
+    pub fn new(order: Vec<EncoderKind>) -> Self {
+        Self {
+            order,
+            place: 0,
+            repeated: false,
         }
-        steps
     }
 
-    fn is_bad(&self) -> bool {
-        !self.software && self.bad.contains(&self.codec)
+    pub fn kind(&self) -> EncoderKind {
+        self.order[self.place]
     }
 
-    pub fn codec(&self) -> VideoCodec {
-        self.codec
-    }
-
-    pub fn software(&self) -> bool {
-        self.software
+    /// Whether one of them is for this format.
+    pub fn plays(&self, codec: VideoCodec) -> bool {
+        self.order.iter().any(|kind| kind.codec == codec)
     }
 
     /// Call when the encoder did not open or stopped working. `gave_pictures`: it is worth a
     /// second try. The viewer has no time for one with an encoder that never gave any. False:
     /// nothing is left to try.
     pub fn failed(&mut self, gave_pictures: bool) -> bool {
-        self.failures = if gave_pictures {
-            self.failures + 1
-        } else {
-            self.failures.max(1) + 1
-        };
-        match next_recovery(self.codec, self.failures, self.fallback) {
-            Recovery::Restart(codec) if codec == self.codec => true,
-            Recovery::Restart(codec) => {
-                (self.codec, self.fallback, self.failures) = (codec, None, 0);
-                !self.is_bad() || self.failed(false)
-            }
-            Recovery::Software => {
-                self.software = true;
-                true
-            }
-            Recovery::GiveUp => false,
+        if gave_pictures && !std::mem::replace(&mut self.repeated, true) {
+            return true;
         }
+        self.repeated = false;
+        let left = self.place + 1 < self.order.len();
+        self.place += usize::from(left);
+        left
     }
 
-    /// Call when the encoder has worked for a good while: failures from before say nothing about
-    /// the next one. The codec and the way of encoding stay.
+    /// Call when the encoder has worked for a good while: a failure from before says nothing
+    /// about the next one. The encoder stays.
     pub fn worked(&mut self) {
-        self.failures = 0;
+        self.repeated = false;
     }
 }
 
@@ -524,9 +531,10 @@ impl Pace {
     /// there was no room: that one is lost.
     pub fn captured(&mut self, now: Instant) -> bool {
         let lost = matches!(self.picture, Picture::Waiting { allowed: true, .. });
-        // A display that is no faster than the wanted rate needs no limit. A display of "60 Hz"
-        // really has 60.02 or 59.94, so with one, a picture would be too early now and then.
-        let allowed = lost || self.fps >= self.refresh_rate || self.limiter.accept(now);
+        // A display that is hardly faster than the wanted rate gets no limit. "60 Hz" can be
+        // 60.02, and pictures do not come evenly, so a limit would drop many more than it has to.
+        let hardly_faster = self.refresh_rate * 10 <= self.fps.saturating_mul(11);
+        let allowed = lost || hardly_faster || self.limiter.accept(now);
         // A picture is too early when others came shortly before, so the next one should follow
         // as quickly. If it has not come after twice that time, the movement is over.
         let gap = self
@@ -1170,144 +1178,172 @@ mod tests {
 
     #[test]
     fn auto_changes_the_capture_method_and_a_fixed_choice_does_not() {
-        let mut order = CaptureOrder::new(CaptureChoice::Auto, None);
+        let mut order = CaptureOrder::new(CaptureChoice::Auto.methods().into());
         assert_eq!(order.method(), Method::Wgc);
         assert!(order.failed(), "the other one is new");
         assert_eq!(order.method(), Method::Dxgi);
         assert!(!order.failed(), "both have failed");
         assert_eq!(order.method(), Method::Wgc);
-        let order = CaptureOrder::new(CaptureChoice::Auto, Some(Method::Dxgi));
+        assert!(!order.failed());
         assert_eq!(order.method(), Method::Dxgi);
-        for (choice, method, other) in [
-            (CaptureChoice::Wgc, Method::Wgc, Method::Dxgi),
-            (CaptureChoice::Dxgi, Method::Dxgi, Method::Wgc),
+        for (choice, method) in [
+            (CaptureChoice::Wgc, Method::Wgc),
+            (CaptureChoice::Dxgi, Method::Dxgi),
         ] {
-            let mut order = CaptureOrder::new(choice, Some(other));
+            let mut order = CaptureOrder::new(choice.methods().into());
             assert_eq!(order.method(), method);
             assert!(!order.failed());
             assert_eq!(order.method(), method);
         }
     }
 
-    /// The encoders tried when every one fails, as codec and software.
-    fn tried(
-        codec: VideoCodec,
-        fallback: Option<VideoCodec>,
-        bad: &[VideoCodec],
-        gave_pictures: bool,
-    ) -> Vec<(VideoCodec, bool)> {
-        let mut steps = EncoderSteps::new(codec, fallback, bad.into());
-        let mut tried = vec![(steps.codec(), steps.software())];
-        while steps.failed(gave_pictures) {
-            tried.push((steps.codec(), steps.software()));
-            assert!(tried.len() < 20, "never gives up");
-        }
-        tried
-    }
+    const HARD_H265: EncoderKind = EncoderKind {
+        codec: H265,
+        software: false,
+    };
+    const HARD_H264: EncoderKind = EncoderKind {
+        codec: H264,
+        software: false,
+    };
+    const SOFT_H264: EncoderKind = EncoderKind {
+        codec: H264,
+        software: true,
+    };
+    const ALL: [EncoderKind; 3] = [HARD_H265, HARD_H264, SOFT_H264];
 
     #[test]
     fn encoders_are_tried_down_to_software() {
-        let (hardware, software) = (false, true);
-        let h264 = [(H264, hardware), (H264, hardware), (H264, software)];
-        assert_eq!(tried(H264, None, &[], true), h264);
-        let mut all = vec![(H265, hardware), (H265, hardware)];
-        assert_eq!(tried(H265, None, &[], true), all);
-        all.extend(h264);
-        assert_eq!(tried(H265, Some(H264), &[], true), all);
-        // Those that never give a picture get one try.
-        assert_eq!(tried(H264, None, &[], false), h264[1..]);
-        assert_eq!(tried(H265, None, &[], false), all[..1]);
-        all.dedup();
-        assert_eq!(tried(H265, Some(H264), &[], false), all);
-    }
-
-    #[test]
-    fn encoders_that_are_known_to_fail_are_passed_over() {
-        let (h265, h264, software) = ((H265, false), (H264, false), (H264, true));
-        assert_eq!(tried(H264, None, &[H264], false), [software]);
-        let both = |bad| tried(H265, Some(H264), bad, false);
-        assert_eq!(both(&[H265]), [h264, software]);
-        assert_eq!(both(&[H264]), [h265, software]);
-        assert_eq!(both(&[H264, H265]), [software]);
-        // Nothing else is left for this viewer.
-        assert_eq!(tried(H265, None, &[H265], false), [h265]);
-        assert_eq!(tried(H265, None, &[H265], true), [h265; 2]);
+        assert_eq!(encoders_for(H265, Some(H264)), ALL);
+        assert_eq!(encoders_for(H264, None), ALL[1..]);
+        assert_eq!(encoders_for(H265, None), ALL[..1]);
+        let tried = |gave_pictures| {
+            let mut steps = EncoderSteps::new(ALL.into());
+            let mut tried = vec![steps.kind()];
+            while steps.failed(gave_pictures) {
+                tried.push(steps.kind());
+                assert!(tried.len() < 20, "never gives up");
+            }
+            tried
+        };
+        assert_eq!(tried(false), ALL, "no time for a second try");
+        assert_eq!(tried(true), ALL.map(|kind| [kind; 2]).concat());
     }
 
     #[test]
     fn an_encoder_that_worked_for_long_gets_a_new_try() {
-        let mut steps = EncoderSteps::new(H264, None, Vec::new());
+        let mut steps = EncoderSteps::new(ALL[1..].into());
         assert!(steps.failed(true) && steps.failed(true));
-        assert!(steps.software());
-        steps.worked();
-        assert!(steps.failed(true), "one failure hours later is not the end");
-        assert!(steps.software(), "but hardware stays out");
-    }
-
-    fn hardware(all: &str) -> Hardware {
-        Hardware {
-            card: "a".into(),
-            all: all.into(),
+        assert_eq!(steps.kind(), SOFT_H264);
+        for hour in 0..5 {
+            assert!(steps.failed(true), "one failure in hour {hour}");
+            assert_eq!(steps.kind(), SOFT_H264, "hardware stays out");
+            steps.worked();
         }
     }
 
-    #[test]
-    fn what_failed_is_remembered_until_the_hardware_changes() {
-        let t0 = Instant::now();
+    /// A PC with these displays that has found out nothing yet.
+    fn known(parts: &str, now: Instant) -> Known {
         let mut known = Known::default();
-        known.check(&hardware("one display"), t0);
-        assert_eq!((known.capture("a"), known.reason("a")), (None, ""));
-        known.capture_failed("a", Method::Dxgi, "no picture", t0);
-        known.encoder_failed("a", H265, "silent", t0 + ms(1));
-        known.encoder_worked("a", H264);
-        known.encoder_failed("a", H264, "busy", t0 + ms(2));
-        known.check(&hardware("one display"), t0 + ms(3));
-        assert_eq!(known.capture("a"), Some(Method::Dxgi));
-        assert_eq!(known.bad_encoders("a"), [H265], "H.264 has worked");
-        assert_eq!(known.reason("a"), "silent");
-        // The other card has other encoders.
-        assert_eq!((known.capture("b"), known.reason("b")), (None, ""));
-        assert_eq!(known.bad_encoders("b"), []);
-        // It was the only one for a viewer, was tried again, and works.
-        known.encoder_worked("a", H265);
-        assert_eq!(known.bad_encoders("a"), []);
-        assert_eq!(known.reason("a"), "no picture", "WGC is still passed over");
-        known.capture_failed("a", Method::Wgc, "neither", t0 + ms(4));
-        assert_eq!(known.reason("a"), "", "nothing is");
+        starts(&mut known, parts, now);
+        known
+    }
 
-        known.encoder_failed("b", H265, "silent", t0 + ms(5));
-        known.check(&hardware("two displays"), t0 + ms(6));
-        assert_eq!(known.capture("a"), None);
-        assert_eq!(known.bad_encoders("b"), []);
+    fn starts(known: &mut Known, parts: &str, now: Instant) {
+        let hardware = Hardware {
+            card: "a".into(),
+            all: parts.into(),
+        };
+        known.check(&hardware, now);
+    }
+
+    /// In which order encoders are tried on card "a", and why not as usual.
+    fn encoders(known: &Known, ways: &[EncoderKind]) -> (Vec<EncoderKind>, String) {
+        let (order, why) = known.order("a", ways);
+        (order, why.map_or("", |(_, reason)| reason).into())
     }
 
     #[test]
-    fn each_failure_is_forgotten_after_five_minutes() {
+    fn what_failed_is_tried_last() {
+        let t0 = Instant::now();
+        let mut known = known("one display", t0);
+        assert_eq!(encoders(&known, &ALL), (ALL.into(), "".into()));
+        known.failed("a", HARD_H265, "silent", t0);
+        let order = [HARD_H264, SOFT_H264, HARD_H265];
+        assert_eq!(encoders(&known, &ALL), (order.into(), "silent".into()));
+        known.failed("a", HARD_H264, "busy", t0 + ms(1));
+        let order = [SOFT_H264, HARD_H265, HARD_H264];
+        assert_eq!(encoders(&known, &ALL), (order.into(), "busy".into()));
+        // All have failed: the turn of the one that had none for the longest time.
+        known.failed("a", SOFT_H264, "too large", t0 + ms(2));
+        assert_eq!(encoders(&known, &ALL), (ALL.into(), "".into()));
+        known.failed("a", HARD_H265, "still silent", t0 + ms(3));
+        let order = [HARD_H264, SOFT_H264, HARD_H265];
+        assert_eq!(encoders(&known, &ALL).0, order);
+        // A viewer is told only what concerns it.
+        assert_eq!(encoders(&known, &ALL[1..]), (ALL[1..].into(), "".into()));
+        assert_eq!(encoders(&known, &ALL[..1]), (ALL[..1].into(), "".into()));
+        // It works, so it is as good as ever.
+        known.worked("a", HARD_H265);
+        assert_eq!(encoders(&known, &ALL).0, ALL);
+
+        // The same for ways of capturing, and each card has its own.
+        let methods = CaptureChoice::Auto.methods();
+        known.failed("a", Method::Wgc, "no picture", t0 + ms(4));
+        let (order, why) = known.order("a", methods);
+        assert_eq!(order, [Method::Dxgi, Method::Wgc]);
+        assert_eq!(why, Some((t0 + ms(4), "no picture")));
+        assert_eq!(known.order("b", methods), (methods.into(), None));
+        assert_eq!(known.order("b", &ALL), (ALL.into(), None));
+    }
+
+    #[test]
+    fn what_failed_is_forgotten_after_five_minutes_or_with_the_hardware() {
         let (t0, five) = (Instant::now(), Duration::from_secs(300));
-        let mut known = Known::default();
-        known.check(&hardware("one display"), t0);
-        known.encoder_worked("a", H264);
-        known.capture_failed("a", Method::Dxgi, "no picture", t0);
-        known.encoder_failed("a", H265, "silent", t0 + ms(2000));
-        known.check(&hardware("one display"), t0 + five - ms(1));
-        assert_eq!(known.capture("a"), Some(Method::Dxgi));
-        assert_eq!(known.bad_encoders("a"), [H265]);
+        let mut known = known("one display", t0);
+        known.failed("a", HARD_H265, "silent", t0);
+        known.failed("a", HARD_H264, "silent", t0 + ms(2000));
+        starts(&mut known, "one display", t0 + five - ms(1));
+        assert_eq!(encoders(&known, &ALL).0[0], SOFT_H264);
+        starts(&mut known, "one display", t0 + five);
+        assert_eq!(encoders(&known, &ALL).0, [HARD_H265, SOFT_H264, HARD_H264]);
+        // It failed again, which counts from then on.
+        known.failed("a", HARD_H264, "still silent", t0 + five);
+        starts(&mut known, "one display", t0 + 2 * five - ms(1));
+        assert_eq!(encoders(&known, &ALL).0, [HARD_H265, SOFT_H264, HARD_H264]);
+        starts(&mut known, "one display", t0 + 2 * five);
+        assert_eq!(encoders(&known, &ALL).0, ALL);
 
-        known.check(&hardware("one display"), t0 + five);
-        assert_eq!(known.capture("a"), None);
-        assert_eq!(known.bad_encoders("a"), [H265], "it failed later");
-        // A viewer that can play nothing else tried it again, which counts from then on.
-        known.encoder_failed("a", H265, "still silent", t0 + five);
-        known.check(&hardware("one display"), t0 + five + ms(2000));
-        assert_eq!(known.bad_encoders("a"), [H265]);
-        assert_eq!(known.reason("a"), "still silent");
-        known.check(&hardware("one display"), t0 + 2 * five);
-        assert_eq!(known.bad_encoders("a"), []);
-        assert_eq!(known.reason("a"), "");
+        known.failed("a", HARD_H265, "silent", t0 + 2 * five);
+        starts(&mut known, "two displays", t0 + 2 * five + ms(1));
+        assert_eq!(encoders(&known, &ALL).0, ALL);
+    }
 
-        // What has worked stays.
-        known.encoder_failed("a", H264, "busy", t0 + 2 * five);
-        assert_eq!(known.bad_encoders("a"), []);
+    #[test]
+    fn an_encoder_that_does_not_open_in_time_has_failed() {
+        let t0 = Instant::now();
+        let mut known = known("one display", t0);
+        known.opening("a", HARD_H265, t0);
+        // The next stream comes too soon to tell.
+        starts(&mut known, "one display", t0 + ms(2000));
+        assert_eq!(encoders(&known, &ALL).0, ALL);
+        known.opening("a", HARD_H265, t0 + ms(2000));
+        known.opened("a", HARD_H265, t0 + ms(2000));
+        starts(&mut known, "one display", t0 + ms(4000));
+        let order = [HARD_H264, SOFT_H264, HARD_H265];
+        let why = "opening the encoder took too long";
+        assert_eq!(encoders(&known, &ALL), (order.into(), why.into()));
+        // That it returns at last does not make it better.
+        known.opened("a", HARD_H265, t0);
+        starts(&mut known, "one display", t0 + ms(6000));
+        assert_eq!(encoders(&known, &ALL).0, order);
+        // It counts from when it began.
+        starts(&mut known, "one display", t0 + REMEMBERED);
+        assert_eq!(encoders(&known, &ALL).0, ALL);
+        // One that has returned leaves nothing behind.
+        known.opening("a", HARD_H265, t0 + REMEMBERED);
+        known.opened("a", HARD_H265, t0 + REMEMBERED);
+        starts(&mut known, "one display", t0 + REMEMBERED + ms(60_000));
+        assert_eq!(encoders(&known, &ALL).0, ALL);
     }
 
     #[test]
@@ -1486,7 +1522,15 @@ mod tests {
         let t0 = Instant::now();
         let mut p = Pace::new(fps);
         p.start(hz as u32);
-        let arrival = |i: u32| t0 + Duration::from_secs_f64(f64::from(i) / hz) + age(i);
+        // They come in order, also when one is older than the time between two.
+        let mut newest = t0;
+        let arrivals: Vec<_> = (0..count)
+            .map(|i| {
+                newest = newest.max(t0 + Duration::from_secs_f64(f64::from(i) / hz) + age(i));
+                newest
+            })
+            .collect();
+        let arrival = |i: u32| arrivals[i as usize];
         let (mut waits, mut last) = (Vec::new(), None);
         for i in 0..count {
             let arrived = arrival(i);
@@ -1529,6 +1573,11 @@ mod tests {
         Duration::from_micros(u64::from(i.wrapping_mul(2_654_435_761) >> 19))
     }
 
+    /// Between 0 and 17 ms, as WGC gives them on GitHub's machines.
+    fn very_uneven(i: u32) -> Duration {
+        uneven(i) * 17 / 8
+    }
+
     /// Requested rate and true rate of the display.
     const RATES: [(u32, f64); 9] = [
         (60, 59.94),
@@ -1559,11 +1608,29 @@ mod tests {
 
     #[test]
     fn a_display_that_is_not_faster_loses_no_picture() {
-        for (fps, hz) in RATES.into_iter().filter(|(fps, hz)| *fps >= *hz as u32) {
+        for (fps, hz) in RATES
+            .into_iter()
+            .filter(|(fps, hz)| f64::from(*fps) * 1.1 >= *hz)
+        {
             let p = paced(fps, hz, (hz * 120.0) as u32, uneven);
             assert!((p.rate - hz).abs() < 0.001, "{fps} fps on {hz} Hz: {p:?}");
             assert_eq!((p.worst, p.last), (ms(0), ms(0)));
         }
+    }
+
+    #[test]
+    fn a_display_that_is_hardly_faster_loses_no_picture_either() {
+        // 60.0 is what the viewer wants. Two that come at the same moment count as one.
+        let p = paced(60, 64.0, 64 * 120, very_uneven);
+        assert!(p.rate >= 60.0, "{p:?}");
+        assert_eq!(p.worst, ms(0));
+        for (fps, hz) in [(60, 66.0), (30, 33.0), (120, 132.0)] {
+            let p = paced(fps, hz, (hz * 120.0) as u32, uneven);
+            assert!((p.rate - hz).abs() < 0.001, "{fps} fps on {hz} Hz: {p:?}");
+        }
+        // This one is faster.
+        let p = paced(60, 75.0, 75 * 120, |_| ms(0));
+        assert!((59.0..61.0).contains(&p.rate), "{p:?}");
     }
 
     #[test]
@@ -1572,7 +1639,7 @@ mod tests {
         for (fps, hz) in RATES {
             let p = paced(fps, hz, (hz * 120.0) as u32, uneven);
             let wanted = f64::from(fps).min(hz);
-            if p.mean > ms(1) / 2 || p.rate < wanted * 0.9 || p.rate > wanted * 1.05 {
+            if p.mean > ms(1) / 2 || p.rate < wanted * 0.9 || p.rate > wanted * 1.1 {
                 bad.push(format!("{fps} fps on {hz} Hz: {p:?}"));
             }
         }

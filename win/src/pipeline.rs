@@ -420,7 +420,16 @@ mod tests {
 
     /// Where the milliseconds of each new picture went, in the order in which they passed.
     /// Only the films of the real screen write here, one at a time.
-    static PASSED: Mutex<Vec<Passed>> = Mutex::new(Vec::new());
+    static FILMED: Mutex<Filmed> = Mutex::new(Filmed {
+        came: 0,
+        passed: Vec::new(),
+    });
+
+    struct Filmed {
+        /// How many pictures the capture gave. Not all of them pass.
+        came: usize,
+        passed: Vec<Passed>,
+    }
 
     struct Passed {
         captured_at: Instant,
@@ -443,6 +452,7 @@ mod tests {
     impl Steps {
         pub(super) fn came(&mut self, captured_at: Instant) {
             self.came = Some((captured_at, Instant::now()));
+            FILMED.lock().unwrap().came += 1;
         }
 
         pub(super) fn wait_ended(&mut self) {
@@ -457,7 +467,7 @@ mod tests {
             };
             if captured == captured_at {
                 let now = Instant::now();
-                PASSED.lock().unwrap().push(Passed {
+                FILMED.lock().unwrap().passed.push(Passed {
                     captured_at,
                     age: came.saturating_duration_since(captured),
                     wait: ended - came,
@@ -574,7 +584,11 @@ mod tests {
         // Longer than the time in which the first keyframe answers all requests.
         std::thread::sleep(Duration::from_millis(500));
         let before = viewer.lock().frames.len();
-        PASSED.lock().unwrap().clear();
+        {
+            let mut film = FILMED.lock().unwrap();
+            film.came = 0;
+            film.passed.clear();
+        }
         let filmed = Instant::now();
         std::thread::sleep(Duration::from_secs(3));
         let (rate, whole, encoding) = {
@@ -582,7 +596,7 @@ mod tests {
             let new = &got.frames[before..];
             let rate = new.len() as f64 / filmed.elapsed().as_secs_f64();
             let whole: Vec<_> = new.iter().map(|f| f.encoded_at - f.captured_at).collect();
-            let passed = PASSED.lock().unwrap();
+            let passed = &FILMED.lock().unwrap().passed;
             let encoding: Vec<_> = new
                 .iter()
                 .filter_map(|f| {
@@ -593,14 +607,17 @@ mod tests {
             (rate, half_and_most(&whole), encoding)
         };
         let steps = {
-            let passed = PASSED.lock().unwrap();
+            let film = FILMED.lock().unwrap();
+            let passed = &film.passed;
             let times = |f: fn(&Passed) -> Duration| {
                 half_and_most(&passed.iter().map(f).collect::<Vec<_>>())
             };
             format!(
-                "{} new pictures, age when they came {}, wait for the encoder {}, conversion \
-                 and hand-over {}, encoding {}",
+                "{} new pictures ({} came from the capture, {} were left out), age when they \
+                 came {}, wait for the encoder {}, conversion and hand-over {}, encoding {}",
                 passed.len(),
+                film.came,
+                film.came.saturating_sub(passed.len()),
                 times(|p| p.age),
                 times(|p| p.wait),
                 times(|p| p.hand_over),

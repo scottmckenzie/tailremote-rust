@@ -3,8 +3,9 @@
 // real screen, and its first lines say which threads there are.
 
 use crate::policy::{
-    CaptureChoice, CaptureOrder, EncoderSteps, FIRST_PICTURE, Hardware, InFlight, KeyframeRequests,
-    Known, Method, Next, Pace, STALL_TIME, needs_new_encoder, no_encoder_left, unplayable,
+    CaptureChoice, CaptureOrder, EncoderKind, EncoderSteps, FIRST_PICTURE, Hardware, InFlight,
+    KeyframeRequests, Known, Method, Next, Pace, STALL_TIME, encoders_for, needs_new_encoder,
+    no_encoder_left, should_encode, unplayable,
 };
 use protocol::media::{
     EncodedFrame, FrameSink, StreamSettings, VideoCodec, VideoStats, VideoStream,
@@ -168,15 +169,17 @@ where
                     let (order, encoders) = {
                         let (mut known, card) = (lock(&known), &hardware.card);
                         known.check(&hardware, machine.now());
-                        let order = CaptureOrder::new(capture, known.capture(card));
-                        let bad = known.bad_encoders(card);
-                        let encoders = EncoderSteps::new(settings.codec, settings.fallback, bad);
-                        // What is not tried now shows in the figures, and this is why.
-                        if !known.reason(card).is_empty() {
+                        let (methods, no_method) = known.order(card, capture.methods());
+                        let all = encoders_for(settings.codec, settings.fallback);
+                        let (kinds, no_encoder) = known.order(card, &all);
+                        // That it does not begin with the best shows in the figures, and this is
+                        // why.
+                        let why = no_method.into_iter().chain(no_encoder);
+                        if let Some((_, reason)) = why.max_by_key(|(at, _)| *at) {
                             control.lock().stats.error =
-                                format!("{} (in an earlier session)", known.reason(card));
+                                format!("{reason} (in an earlier session)");
                         }
-                        (order, encoders)
+                        (CaptureOrder::new(methods), EncoderSteps::new(kinds))
                     };
                     let film = Film {
                         awake: machine.awake(),
@@ -449,13 +452,11 @@ impl<M: Machine> Film<M> {
 
     /// The way of capturing does not work. True when there is another one to try.
     fn capture_failed(&mut self, reason: &str) -> bool {
-        let before = self.capture.method();
-        let untried = self.capture.failed();
-        let next = self.capture.method();
-        if next != before && self.awake {
-            lock(&self.known).capture_failed(&self.card, next, reason, self.machine.now());
+        if self.awake {
+            let (method, now) = (self.capture.method(), self.machine.now());
+            lock(&self.known).failed(&self.card, method, reason, now);
         }
-        untried
+        self.capture.failed()
     }
 
     /// Captures and encodes until something about the screen has to change.
@@ -470,7 +471,7 @@ impl<M: Machine> Film<M> {
             if self.control.stopped() {
                 if let Some(silent) = &encoder
                     && !silent.works()
-                    && silent.since.is_some_and(|t| t.elapsed() >= SUSPICIOUS)
+                    && silent.waited >= SUSPICIOUS
                 {
                     self.remember("the encoder gave no picture until the viewer left");
                 }
@@ -506,17 +507,15 @@ impl<M: Machine> Film<M> {
                     },
                 },
             };
-            if seen {
-                running.since.get_or_insert(now);
-            }
+            let backlog = self.sink.backlog();
+            running.watch(now, seen && should_encode(1, backlog));
             let works = running.works();
             if works {
                 self.failures = 0;
                 self.shown = true;
-                if !running.noted && !self.encoders.software() {
-                    lock(&self.known).encoder_worked(&self.card, self.encoders.codec());
+                if !std::mem::replace(&mut running.noted, true) {
+                    lock(&self.known).worked(&self.card, self.encoders.kind());
                 }
-                running.noted = true;
                 if now.saturating_duration_since(running.opened) >= GOOD_WHILE {
                     self.encoders.worked();
                 }
@@ -535,7 +534,7 @@ impl<M: Machine> Film<M> {
 
             // Before the first picture the encoder has nothing to do with it.
             let blameless = works || running.fresh;
-            let room = running.room(self.sink.backlog(), now);
+            let room = running.room(backlog, now);
             let key = running.fresh || self.keys.due(now);
             let wait = match self.pace.next(now, room, key) {
                 Next::Submit { again } => {
@@ -643,9 +642,8 @@ impl<M: Machine> Film<M> {
         if !worked {
             self.remember(&reason);
         }
-        let codec = self.encoders.codec();
         if !self.encoders.failed(worked) {
-            return Some(Cut::GiveUp(no_encoder_left(codec, &reason)));
+            return Some(self.no_encoder_left(&reason));
         }
         self.failure(reason, !worked).err().map(Cut::GiveUp)
     }
@@ -656,9 +654,8 @@ impl<M: Machine> Film<M> {
         const REASON: &str = "The graphics driver stopped working";
         if !encoder_blameless {
             self.remember(REASON);
-            let codec = self.encoders.codec();
             if !self.encoders.failed(false) {
-                return Cut::GiveUp(no_encoder_left(codec, REASON));
+                return self.no_encoder_left(REASON);
             }
         }
         Cut::Failed {
@@ -667,16 +664,18 @@ impl<M: Machine> Film<M> {
         }
     }
 
-    /// The present encoder never gave a picture. Later streams do not begin with it.
+    fn no_encoder_left(&self, reason: &str) -> Cut {
+        let codec = match self.encoders.plays(VideoCodec::H264) {
+            true => VideoCodec::H264,
+            false => VideoCodec::H265,
+        };
+        Cut::GiveUp(no_encoder_left(codec, reason))
+    }
+
+    /// The present encoder never gave a picture.
     fn remember(&self, reason: &str) {
-        if !self.encoders.software() {
-            lock(&self.known).encoder_failed(
-                &self.card,
-                self.encoders.codec(),
-                reason,
-                self.machine.now(),
-            );
-        }
+        let (kind, now) = (self.encoders.kind(), self.machine.now());
+        lock(&self.known).failed(&self.card, kind, reason, now);
     }
 
     fn open_encoder(
@@ -685,9 +684,11 @@ impl<M: Machine> Film<M> {
         fps: u32,
     ) -> Result<Encoding<<M::Screen as Screen>::Coder>, String> {
         let (width, height) = screen.size();
+        let kind = self.encoders.kind();
+        let EncoderKind { codec, software } = kind;
         let setup = Setup {
-            codec: self.encoders.codec(),
-            software: self.encoders.software(),
+            codec,
+            software,
             width,
             height,
             fps,
@@ -703,9 +704,14 @@ impl<M: Machine> Film<M> {
             let (work, control, sink) = (work.clone(), self.control.clone(), self.sink.clone());
             move |frame| deliver(frame, &work, &control, &*sink)
         };
-        let coder = screen.open_coder(setup, Box::new(on_frame))?;
+        let since = self.machine.now();
+        lock(&self.known).opening(&self.card, kind, since);
+        let coder = screen.open_coder(setup, Box::new(on_frame));
+        lock(&self.known).opened(&self.card, kind, since);
+        let coder = coder?;
         // Opening takes a while, which is not the encoder being silent.
-        lock(&work).inside = InFlight::new(Instant::now());
+        let now = Instant::now();
+        lock(&work).inside = InFlight::new(now);
         {
             let stats = &mut self.control.lock().stats;
             stats.backend = coder.name().into();
@@ -720,7 +726,8 @@ impl<M: Machine> Film<M> {
             fps,
             bitrate: setup.bitrate,
             opened,
-            since: None,
+            waited: Duration::ZERO,
+            watched: now,
             fresh: true,
             noted: false,
         })
@@ -735,8 +742,10 @@ struct Encoding<C> {
     fps: u32,
     bitrate: u32,
     opened: Instant,
-    /// Since when there is a picture that it can take.
-    since: Option<Instant>,
+    /// How long it could have given a picture: there was one to encode, and the viewer had room.
+    waited: Duration,
+    /// When `waited` was last looked after.
+    watched: Instant,
     /// No picture was submitted yet. The first one has to become a keyframe.
     fresh: bool,
     /// That it works is in `Film::known`.
@@ -761,6 +770,14 @@ impl<C: Coder> Encoding<C> {
         lock(&self.work).works
     }
 
+    /// Call each time around. `could`: it is up to the encoder that there is no picture.
+    fn watch(&mut self, now: Instant, could: bool) {
+        if could {
+            self.waited += now.saturating_duration_since(self.watched);
+        }
+        self.watched = now;
+    }
+
     /// Why this encoder has to be replaced.
     fn problem(&self, now: Instant) -> Option<String> {
         if let Some(error) = self.coder.error() {
@@ -772,8 +789,7 @@ impl<C: Coder> Encoding<C> {
             return work.problem.clone();
         }
         // By the clock alone: on a screen that stands still it gets few pictures.
-        let silent = |since| now.saturating_duration_since(since) >= STALL_TIME;
-        if !work.works && self.since.is_some_and(silent) {
+        if !work.works && self.waited >= STALL_TIME {
             return Some("the encoder gave no picture".into());
         }
         let stalled = work.inside.stalled(credits, now);
