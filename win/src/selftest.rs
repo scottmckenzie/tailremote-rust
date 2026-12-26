@@ -482,8 +482,7 @@ impl Opened {
                 ),
                 None => format!("first acquired frame {when}: none came"),
             });
-            // Compared with the number of frames below it tells who misses updates: Windows, or
-            // this program because it is slow.
+            // With the number of frames below it tells how many updates Windows put into one.
             log.line(format!(
                 "Windows counted {} updates of the screen {when}",
                 dxgi.updates()

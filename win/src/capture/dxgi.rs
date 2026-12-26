@@ -32,8 +32,10 @@ pub struct Dxgi {
     /// None only while dropping.
     duplication: Option<IDXGIOutputDuplication>,
     context: ID3D11DeviceContext,
-    /// Our copy of the desktop, so Windows gets its own picture back at once.
+    /// Our copy of the desktop. Windows' own picture is only valid until it gets it back.
     copy: ID3D11Texture2D,
+    /// Windows has not got its picture back yet, see `release`.
+    held: bool,
     width: u32,
     height: u32,
     /// None until the first frame has come.
@@ -84,6 +86,7 @@ impl Dxgi {
             duplication: Some(duplication),
             context,
             copy,
+            held: false,
             width: mode.Width,
             height: mode.Height,
             first: None,
@@ -96,10 +99,24 @@ impl Dxgi {
         self.first
     }
 
-    /// How many updates of the screen Windows put into the frames so far. More than there were
-    /// frames means that this program was too slow to take them all.
+    /// How many updates of the screen Windows put into the frames so far. With more of them than
+    /// frames, some had several: Windows puts together what comes while nobody waits for a
+    /// frame. GitHub's machines, which have no graphics card, gave two updates in each frame
+    /// even to a program that waited all the time.
     pub(crate) fn updates(&self) -> u64 {
         self.updates
+    }
+
+    /// Gives Windows its picture back. Microsoft's advice for `ReleaseFrame` is to do that just
+    /// before asking for the next one: from then on Windows copies every update of the screen
+    /// for us, also those that nobody will see.
+    fn release(&mut self) {
+        if let Some(duplication) = self.duplication.as_ref().filter(|_| self.held) {
+            // SAFETY: balances the successful AcquireNextFrame in `next`. A lost duplication
+            // shows up again in the next one.
+            let _ = unsafe { duplication.ReleaseFrame() };
+        }
+        self.held = false;
     }
 
     /// Windows only has a picture to give once something is drawn, and on a desktop that stands
@@ -147,6 +164,7 @@ impl Dxgi {
 
 impl Capture for Dxgi {
     fn next(&mut self, wait: Duration) -> Result<Captured, String> {
+        self.release();
         let duplication = self.duplication.as_ref().ok_or("already closed")?;
         // Capped so that no value can mean "for ever".
         let wait = wait.min(Duration::from_secs(10)).as_millis() as u32;
@@ -154,7 +172,7 @@ impl Capture for Dxgi {
         let mut desktop = None;
         // SAFETY: both pointers are to live locals; `desktop` receives an owned reference.
         match unsafe { duplication.AcquireNextFrame(wait, &mut info, &mut desktop) } {
-            Ok(()) => {}
+            Ok(()) => self.held = true,
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                 self.nudge();
                 return Ok(Captured::Nothing);
@@ -174,29 +192,18 @@ impl Capture for Dxgi {
             present_time_zero: no_picture,
             accumulated_frames: info.AccumulatedFrames,
         });
-        let copied = if no_picture {
-            Ok(true)
-        } else {
-            self.copy(desktop)
-        };
-        // SAFETY: balances the successful AcquireNextFrame above. The copy is already queued and
-        // Direct3D keeps the order. A lost duplication shows up again in the next acquire.
-        let _ = unsafe { duplication.ReleaseFrame() };
-        match copied {
-            Err(e) => Err(e),
-            Ok(false) => Ok(Captured::Recreate),
-            Ok(true) if no_picture => {
-                self.nudge();
-                Ok(Captured::Nothing)
-            }
-            Ok(true) => {
-                self.nudge_at = None;
-                Ok(Captured::Frame {
-                    texture: self.copy.clone(),
-                    captured_at: clock::from_qpc(time),
-                })
-            }
+        if no_picture {
+            self.nudge();
+            return Ok(Captured::Nothing);
         }
+        if !self.copy(desktop)? {
+            return Ok(Captured::Recreate);
+        }
+        self.nudge_at = None;
+        Ok(Captured::Frame {
+            texture: self.copy.clone(),
+            captured_at: clock::from_qpc(time),
+        })
     }
 
     /// Does nothing: duplication leaves the pointer out and this stage does not draw it.
@@ -224,9 +231,75 @@ impl Last {
 
 impl Drop for Dxgi {
     fn drop(&mut self) {
+        self.release();
         if let Some(duplication) = self.duplication.take() {
             let last = Last(duplication);
             finish_within(STOP_LIMIT, "dxgi-stop", move || last.release());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::display::{create_device, displays};
+    use crate::patience::PATIENCE;
+    use crate::policy::percentile;
+    use crate::selftest::Animation;
+    use crate::testing::{is_wine, one_at_a_time, say, skipped};
+
+    /// Not much of a test but a measurement. On GitHub's machines Windows puts two updates into
+    /// each frame. This tells whether that depends on when it gets its picture back and when it
+    /// is asked for the next one.
+    #[test]
+    fn duplication_gives_frames_whenever_it_is_asked() {
+        if is_wine() {
+            skipped(
+                "duplication_gives_frames_whenever_it_is_asked",
+                "Wine has no screen capture",
+            );
+            return;
+        }
+        let _turn = one_at_a_time();
+        let display = displays().into_iter().next().expect("a display");
+        let device = create_device(&display.adapter).unwrap();
+        let _window = Animation::start(display.info.id.clone()).unwrap();
+        for (what, at_once, pause) in [
+            ("given back before the next one", false, 0),
+            ("given back at once", true, 0),
+            ("given back at once, asked 5 ms later", true, 5),
+            ("given back at once, asked 10 ms later", true, 10),
+        ] {
+            let begin = Instant::now();
+            // Windows may not be done with the one from before.
+            let mut dxgi = loop {
+                match Dxgi::open(&display, &device) {
+                    Ok(dxgi) => break dxgi,
+                    Err(e) => assert!(begin.elapsed() < PATIENCE, "{e}"),
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            let mut ages = Vec::new();
+            let begin = Instant::now();
+            while begin.elapsed() < Duration::from_millis(1500) {
+                match dxgi.next(Duration::from_millis(100)).unwrap() {
+                    Captured::Frame { captured_at, .. } => ages.push(captured_at.elapsed()),
+                    Captured::Nothing => continue,
+                    Captured::Recreate => panic!("the display changed"),
+                }
+                if at_once {
+                    dxgi.release();
+                }
+                std::thread::sleep(Duration::from_millis(pause));
+            }
+            let updates = dxgi.updates();
+            drop(dxgi);
+            assert!(!ages.is_empty(), "{what}: no frame");
+            say(&format!(
+                "duplication, {what}: {} frames with {updates} updates in 1.5 s, age p50 {:.1} ms",
+                ages.len(),
+                percentile(&ages, 50).unwrap_or_default().as_secs_f64() * 1000.0,
+            ));
         }
     }
 }

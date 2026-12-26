@@ -74,7 +74,7 @@ for exe in "${programs[@]}"; do
     fi
     # Figures of tests that pass: how often the flash window's first paint was lost, and how
     # fast the way from the screen to the encoded frame is.
-    grep -aE 'flash starts|video chain' "$out" || true
+    grep -aE 'flash starts|video chain|duplication, ' "$out" || true
 done
 check_all_found || failed=1
 echo "$total tests passed in all"
