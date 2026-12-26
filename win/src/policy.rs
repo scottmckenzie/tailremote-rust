@@ -68,6 +68,12 @@ impl FrameLimiter {
         Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
     }
 
+    /// When a frame that came too early may go out after all, if no newer one came. A little
+    /// after its turn, so that the newer one is not beaten by a millisecond.
+    fn late(&self) -> Option<Instant> {
+        self.next_due.map(|due| due + self.interval / 5)
+    }
+
     pub fn accept(&mut self, captured_at: Instant) -> bool {
         let Some(due) = self.next_due else {
             self.next_due = Some(captured_at + self.interval);
@@ -130,6 +136,405 @@ pub enum CaptureChoice {
     Auto,
     Wgc,
     Dxgi,
+}
+
+/// The two ways to capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Wgc,
+    Dxgi,
+}
+
+impl Method {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Wgc => "wgc",
+            Method::Dxgi => "dxgi",
+        }
+    }
+}
+
+/// How long a capture may take to give its first picture. Even a still desktop gives one.
+pub const FIRST_PICTURE: Duration = Duration::from_secs(2);
+
+/// Which way of capturing to open next.
+pub struct CaptureOrder {
+    choice: CaptureChoice,
+    method: Method,
+}
+
+impl CaptureOrder {
+    pub fn new(choice: CaptureChoice) -> Self {
+        let method = match choice {
+            CaptureChoice::Auto | CaptureChoice::Wgc => Method::Wgc,
+            CaptureChoice::Dxgi => Method::Dxgi,
+        };
+        Self { choice, method }
+    }
+
+    pub fn method(&self) -> Method {
+        self.method
+    }
+
+    /// Call when the method did not start or gave no picture in time. It can also fail for a
+    /// reason that hits both, such as a display that is just being switched off, so `Auto` goes
+    /// back and forth.
+    pub fn failed(&mut self) {
+        if self.choice == CaptureChoice::Auto {
+            self.method = match self.method {
+                Method::Wgc => Method::Dxgi,
+                Method::Dxgi => Method::Wgc,
+            };
+        }
+    }
+}
+
+/// Which encoder to open next: the way down that `next_recovery` describes.
+pub struct EncoderSteps {
+    codec: VideoCodec,
+    software: bool,
+    failures: u32,
+    fallback: Option<VideoCodec>,
+}
+
+impl EncoderSteps {
+    pub fn new(codec: VideoCodec, fallback: Option<VideoCodec>) -> Self {
+        Self {
+            codec,
+            software: false,
+            failures: 0,
+            fallback,
+        }
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    pub fn software(&self) -> bool {
+        self.software
+    }
+
+    /// Call when the encoder did not open or stopped working. False: nothing is left to try.
+    pub fn failed(&mut self) -> bool {
+        self.failures += 1;
+        match next_recovery(self.codec, self.failures, self.fallback) {
+            Recovery::Restart(codec) if codec == self.codec => true,
+            Recovery::Restart(codec) => {
+                *self = Self::new(codec, None);
+                true
+            }
+            Recovery::Software => {
+                self.software = true;
+                true
+            }
+            Recovery::GiveUp => false,
+        }
+    }
+
+    /// Call when the encoder has worked for a good while: failures from before say nothing about
+    /// the next one. The codec and the way of encoding stay.
+    pub fn worked(&mut self) {
+        self.failures = 0;
+    }
+}
+
+/// The formats to offer viewers, best first. `wanted` is what `--codec` says, `h265` whether a
+/// hardware encoder for it works. H.264 always works, because Windows has a software encoder.
+/// Empty when only H.265 is wanted and there is none.
+pub fn offered_codecs(wanted: Option<VideoCodec>, h265: bool) -> Vec<VideoCodec> {
+    [(VideoCodec::H265, h265), (VideoCodec::H264, true)]
+        .into_iter()
+        .filter(|&(codec, works)| works && wanted.is_none_or(|w| w == codec))
+        .map(|(codec, _)| codec)
+        .collect()
+}
+
+/// What the user reads when no encoder is left. `reason` is the last failure.
+pub fn no_encoder_left(codec: VideoCodec, reason: &str) -> String {
+    match codec {
+        VideoCodec::H264 => format!("No video encoder works on this PC. Last problem: {reason}"),
+        VideoCodec::H265 => format!(
+            "This PC cannot encode H.265, and H.264 is no way out: this viewer cannot play it, or \
+             --codec h265 rules it out. Last problem: {reason}"
+        ),
+    }
+}
+
+/// Merges keyframe requests. A viewer sends one for every picture it misses and repeats them
+/// until a keyframe comes, and keyframes are large.
+#[derive(Default)]
+pub struct KeyframeRequests {
+    asked: bool,
+    last: Option<Instant>,
+}
+
+impl KeyframeRequests {
+    /// A request this soon after a keyframe was sent before the viewer could have it, so that
+    /// keyframe is the answer. If it was lost on the way, the viewer asks again.
+    const ANSWERED: Duration = Duration::from_millis(100);
+    /// Chrome's own encoders make at most one keyframe on request in this time as well.
+    const INTERVAL: Duration = Duration::from_millis(300);
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn ask(&mut self, now: Instant) {
+        if !self.sent_within(Self::ANSWERED, now) {
+            self.asked = true;
+        }
+    }
+
+    pub fn due(&self, now: Instant) -> bool {
+        self.asked && !self.sent_within(Self::INTERVAL, now)
+    }
+
+    /// Call when a keyframe goes to the encoder, for whatever reason.
+    pub fn submitted(&mut self, now: Instant) {
+        self.asked = false;
+        self.last = Some(now);
+    }
+
+    fn sent_within(&self, time: Duration, now: Instant) -> bool {
+        self.last
+            .is_some_and(|last| now.saturating_duration_since(last) < time)
+    }
+}
+
+/// What to do with the newest picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Give it to the encoder. `again`: it was there before and the screen stands still.
+    Submit { again: bool },
+    /// Wait for a newer one, but no longer than this.
+    Wait(Duration),
+}
+
+/// Decides when a picture goes to the encoder. It knows only the newest one: an older one that
+/// had to wait is forgotten the moment a newer one comes, so nothing can queue here.
+pub struct Pace {
+    limiter: FrameLimiter,
+    picture: Picture,
+}
+
+enum Picture {
+    None,
+    Waiting {
+        /// The frame rate allows a picture now. Stays true for a newer one that replaces it.
+        allowed: bool,
+    },
+    Sent {
+        at: Instant,
+        resends: u32,
+    },
+}
+
+impl Pace {
+    /// How soon to look again whether there is room. Nothing wakes the loop for that.
+    const LOOK: Duration = Duration::from_millis(1);
+
+    pub fn new(fps: u32) -> Self {
+        Self {
+            limiter: FrameLimiter::new(fps),
+            picture: Picture::None,
+        }
+    }
+
+    pub fn set_fps(&mut self, fps: u32) {
+        self.limiter.set_fps(fps);
+    }
+
+    /// A new picture. True when it replaces one that the frame rate allowed but for which there
+    /// was no room: that one is lost.
+    pub fn captured(&mut self, at: Instant) -> bool {
+        let lost = matches!(self.picture, Picture::Waiting { allowed: true });
+        self.picture = Picture::Waiting {
+            allowed: lost || self.limiter.accept(at),
+        };
+        lost
+    }
+
+    /// `room`: the encoder and the viewer can take a picture. `key`: a keyframe is due, which
+    /// waits neither for the frame rate nor for a change on the screen.
+    pub fn next(&mut self, now: Instant, room: bool, key: bool) -> Next {
+        let (due, again) = match self.picture {
+            Picture::None => return Next::Wait(Duration::MAX),
+            Picture::Waiting { allowed: true } => (now, false),
+            Picture::Waiting { allowed: false } => (self.limiter.late().unwrap_or(now), false),
+            Picture::Sent { at, resends } => {
+                let pause = still_interval(resends).max(self.limiter.interval);
+                (at + pause, true)
+            }
+        };
+        if due > now && !key {
+            return Next::Wait(due - now);
+        }
+        if !room {
+            return Next::Wait(Self::LOOK);
+        }
+        Next::Submit { again }
+    }
+
+    /// Call when the picture went to the encoder.
+    pub fn sent(&mut self, now: Instant) {
+        let resends = match self.picture {
+            Picture::Sent { resends, .. } => resends.saturating_add(1),
+            Picture::Waiting { allowed: false } => {
+                // It took the place of the one that is due now.
+                self.limiter.accept(now);
+                0
+            }
+            _ => 0,
+        };
+        self.picture = Picture::Sent { at: now, resends };
+    }
+
+    /// The picture is gone, because the capture it came from is.
+    pub fn forget(&mut self) {
+        self.picture = Picture::None;
+    }
+}
+
+/// What the encoder has in hand. One per encoder instance.
+///
+/// Normally that is one picture: a second one would wait inside the encoder while newer ones
+/// arrive. But an encoder may also hold a picture back until it gets the next, so after a pause
+/// it gets one more.
+pub struct InFlight {
+    /// Capture time and submission time, oldest first.
+    inside: VecDeque<(Instant, Instant)>,
+    limit: usize,
+    watchdog: Watchdog,
+    silent: bool,
+    /// When the encoder last had a free place or gave something.
+    alive: Instant,
+}
+
+impl InFlight {
+    /// Longer than any encoder in working order takes for a picture.
+    const HELD_BACK: Duration = Duration::from_millis(100);
+
+    pub fn new(now: Instant) -> Self {
+        Self {
+            inside: VecDeque::new(),
+            limit: 1,
+            watchdog: Watchdog::new(),
+            silent: false,
+            alive: now,
+        }
+    }
+
+    pub fn room(&mut self, credits: u32, backlog: usize, now: Instant) -> bool {
+        if !should_encode(credits, backlog) {
+            return false;
+        }
+        let held_back = self.inside.back().is_some_and(|(_, submitted)| {
+            now.saturating_duration_since(*submitted) >= Self::HELD_BACK
+        });
+        if held_back {
+            self.limit = self.inside.len() + 1;
+        }
+        self.inside.len() < self.limit
+    }
+
+    pub fn submitted(&mut self, captured_at: Instant, now: Instant) {
+        self.inside.push_back((captured_at, now));
+        self.silent = self.watchdog.submitted(now);
+    }
+
+    /// The encoder gave the picture that was captured then. Returns how long that took.
+    pub fn came_out(&mut self, captured_at: Instant, now: Instant) -> Option<Duration> {
+        self.alive = now;
+        self.silent = false;
+        // A new one, so that it is noticed too when the encoder stops later.
+        self.watchdog = Watchdog::new();
+        // Pictures come out in order. What went in before this one was left out.
+        let place = self.inside.iter().position(|(at, _)| *at == captured_at);
+        let count = (place.unwrap_or(0) + 1).min(self.inside.len());
+        let (_, submitted) = self.inside.drain(..count).next_back()?;
+        if self.inside.is_empty() {
+            self.limit = 1;
+        }
+        Some(now.saturating_duration_since(submitted))
+    }
+
+    /// True when the encoder takes nothing or gives nothing.
+    pub fn stalled(&mut self, credits: u32, now: Instant) -> bool {
+        if credits > 0 {
+            self.alive = now;
+        }
+        self.silent || now.saturating_duration_since(self.alive) >= STALL_TIME
+    }
+}
+
+/// Why a frame from an encoder must not reach the viewer. None when it may.
+pub fn unplayable(first: bool, key: bool, parameter_sets: bool) -> Option<&'static str> {
+    if key && !parameter_sets {
+        return Some("the encoder gave a keyframe without parameter sets");
+    }
+    (first && !key).then_some("the encoder did not start with a keyframe")
+}
+
+/// Whether an encoder opened for one frame rate cannot serve another. It spends the bitrate as if
+/// frames came at the rate it was opened with.
+pub fn needs_new_encoder(opened_fps: u32, fps: u32) -> bool {
+    fps > opened_fps || fps.saturating_mul(2) < opened_fps
+}
+
+/// The mouse buttons that are down because of us, by the numbers the browser uses.
+#[derive(Default)]
+pub struct HeldButtons([bool; 5]);
+
+impl HeldButtons {
+    /// True when this changes something. A release for a button that is not held must not reach
+    /// Windows: it would end a press the user makes on the PC itself.
+    pub fn change(&mut self, button: u8, down: bool) -> bool {
+        self.0
+            .get_mut(usize::from(button))
+            .is_some_and(|held| std::mem::replace(held, down) != down)
+    }
+
+    pub fn all(&self) -> Vec<u8> {
+        (0..).zip(self.0).filter(|b| b.1).map(|b| b.0).collect()
+    }
+}
+
+/// A part of the desktop in pixels. As in Windows, `right` and `bottom` are the first ones outside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Turns a position on a display, 0 to 65535 in both directions, into the position on the whole
+/// desktop that `SendInput` wants. Windows divides the desktop into 65536 steps and rounds down,
+/// so this aims at the middle of the pixel.
+pub fn to_virtual_desktop(x: u16, y: u16, display: Rect, desktop: Rect) -> (i32, i32) {
+    let one = |norm: u16, (from, to): (i32, i32), (desktop_from, desktop_to): (i32, i32)| {
+        let size = f64::from(desktop_to) - f64::from(desktop_from);
+        if size < 1.0 {
+            return 0;
+        }
+        let last = (f64::from(to) - f64::from(from) - 1.0).max(0.0);
+        let pixel = f64::from(from) + f64::from(norm) / 65535.0 * last;
+        let place = (pixel - f64::from(desktop_from) + 0.5) * 65536.0 / size;
+        place.round().clamp(0.0, 65535.0) as i32
+    };
+    (
+        one(
+            x,
+            (display.left, display.right),
+            (desktop.left, desktop.right),
+        ),
+        one(
+            y,
+            (display.top, display.bottom),
+            (desktop.top, desktop.bottom),
+        ),
+    )
 }
 
 /// Turns a reading of a Windows tick counter into an `Instant`. `now_ticks` and `now` are the
@@ -581,6 +986,449 @@ mod tests {
         assert_eq!(next_recovery(H264, 9, None), Recovery::GiveUp);
         assert_eq!(next_recovery(H265, 1, None), Recovery::Restart(H265));
         assert_eq!(next_recovery(H265, 2, None), Recovery::GiveUp);
+    }
+
+    #[test]
+    fn auto_changes_the_capture_method_and_a_fixed_choice_does_not() {
+        let mut order = CaptureOrder::new(CaptureChoice::Auto);
+        assert_eq!(order.method(), Method::Wgc);
+        order.failed();
+        assert_eq!(order.method(), Method::Dxgi);
+        order.failed();
+        assert_eq!(order.method(), Method::Wgc);
+        for (choice, method) in [
+            (CaptureChoice::Wgc, Method::Wgc),
+            (CaptureChoice::Dxgi, Method::Dxgi),
+        ] {
+            let mut order = CaptureOrder::new(choice);
+            assert_eq!(order.method(), method);
+            order.failed();
+            assert_eq!(order.method(), method);
+        }
+    }
+
+    /// The encoders tried when every one fails, as "H265 hardware" and so on.
+    fn tried(codec: VideoCodec, fallback: Option<VideoCodec>) -> Vec<(VideoCodec, bool)> {
+        let mut steps = EncoderSteps::new(codec, fallback);
+        let mut tried = vec![(steps.codec(), steps.software())];
+        while steps.failed() {
+            tried.push((steps.codec(), steps.software()));
+            assert!(tried.len() < 20, "never gives up");
+        }
+        tried
+    }
+
+    #[test]
+    fn encoders_are_tried_down_to_software() {
+        let (hardware, software) = (false, true);
+        let h264 = [(H264, hardware), (H264, hardware), (H264, software)];
+        assert_eq!(tried(H264, None), h264);
+        let mut all = vec![(H265, hardware), (H265, hardware)];
+        assert_eq!(tried(H265, None), all);
+        all.extend(h264);
+        assert_eq!(tried(H265, Some(H264)), all);
+    }
+
+    #[test]
+    fn an_encoder_that_worked_for_long_gets_a_new_try() {
+        let mut steps = EncoderSteps::new(H264, None);
+        assert!(steps.failed() && steps.failed());
+        assert!(steps.software());
+        steps.worked();
+        assert!(steps.failed(), "one failure hours later is not the end");
+        assert!(steps.software(), "but hardware stays out");
+    }
+
+    #[test]
+    fn h265_is_offered_only_with_an_encoder_for_it() {
+        assert_eq!(offered_codecs(None, true), [H265, H264]);
+        assert_eq!(offered_codecs(None, false), [H264]);
+        assert_eq!(offered_codecs(Some(H264), true), [H264]);
+        assert_eq!(offered_codecs(Some(H265), true), [H265]);
+        assert_eq!(offered_codecs(Some(H265), false), []);
+    }
+
+    #[test]
+    fn giving_up_on_h265_says_what_the_user_can_do() {
+        let text = no_encoder_left(H265, "no hardware encoder");
+        assert!(text.contains("H.265") && text.contains("H.264"), "{text}");
+        assert!(text.contains("no hardware encoder"), "{text}");
+        let text = no_encoder_left(H264, "MFTEnumEx failed");
+        assert!(!text.contains("H.265"), "{text}");
+        assert!(text.contains("MFTEnumEx failed"), "{text}");
+    }
+
+    #[test]
+    fn a_flood_of_keyframe_requests_is_one_keyframe() {
+        let t0 = Instant::now();
+        let mut k = KeyframeRequests::new();
+        assert!(!k.due(t0), "nobody asked");
+        let mut keys = Vec::new();
+        for i in 0..100 {
+            let now = t0 + ms(i);
+            k.ask(now);
+            if k.due(now) {
+                k.submitted(now);
+                keys.push(i);
+            }
+        }
+        assert_eq!(keys, [0], "at once, and only one");
+        assert!(!k.due(t0 + ms(5000)), "the keyframe answered them all");
+    }
+
+    #[test]
+    fn a_later_keyframe_request_is_served_but_not_too_often() {
+        let t0 = Instant::now();
+        let mut k = KeyframeRequests::new();
+        k.submitted(t0);
+        // The viewer cannot have seen the keyframe yet, so this is about an older loss.
+        k.ask(t0 + ms(50));
+        assert!(!k.due(t0 + ms(1000)));
+        // This one is about the keyframe itself.
+        k.ask(t0 + ms(150));
+        assert!(!k.due(t0 + ms(299)));
+        assert!(k.due(t0 + ms(300)));
+        k.submitted(t0 + ms(300));
+        // Asking on and on gives a keyframe now and then, not one per request.
+        let mut keys = 0;
+        for i in 300..3300 {
+            k.ask(t0 + ms(i));
+            if k.due(t0 + ms(i)) {
+                k.submitted(t0 + ms(i));
+                keys += 1;
+            }
+        }
+        assert!((5..=10).contains(&keys), "{keys}");
+    }
+
+    #[test]
+    fn pictures_go_out_at_once_while_there_is_room() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(100);
+        assert!(
+            matches!(p.next(t0, true, false), Next::Wait(_)),
+            "no picture"
+        );
+        assert!(matches!(p.next(t0, true, true), Next::Wait(_)), "nor a key");
+        for i in 0..10 {
+            let now = t0 + ms(i * 10);
+            assert!(!p.captured(now));
+            assert_eq!(p.next(now, true, false), Next::Submit { again: false });
+            p.sent(now);
+            assert!(matches!(p.next(now, true, false), Next::Wait(_)));
+        }
+    }
+
+    #[test]
+    fn only_the_newest_picture_waits_for_room() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(100);
+        p.captured(t0);
+        p.sent(t0);
+        let mut dropped = 0;
+        for i in 1..=5 {
+            let now = t0 + ms(i * 10);
+            dropped += u32::from(p.captured(now));
+            let Next::Wait(wait) = p.next(now, false, false) else {
+                panic!("no room");
+            };
+            assert!(wait <= ms(1), "room must be noticed at once");
+        }
+        assert_eq!(dropped, 4, "each one replaced the one before");
+        assert_eq!(
+            p.next(t0 + ms(51), true, false),
+            Next::Submit { again: false }
+        );
+        p.sent(t0 + ms(51));
+        assert!(matches!(p.next(t0 + ms(52), true, false), Next::Wait(_)));
+    }
+
+    #[test]
+    fn a_picture_over_the_frame_rate_still_comes_when_it_is_the_last() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(50); // 20 ms
+        p.captured(t0);
+        p.sent(t0);
+        // Too early, and no newer one follows.
+        assert!(!p.captured(t0 + ms(5)));
+        let Next::Wait(wait) = p.next(t0 + ms(5), true, false) else {
+            panic!("over the frame rate");
+        };
+        assert!(wait >= ms(1) && wait <= ms(19), "{wait:?}");
+        assert_eq!(
+            p.next(t0 + ms(24), true, false),
+            Next::Submit { again: false }
+        );
+        p.sent(t0 + ms(24));
+        // Too early, but a newer one follows: that one is sent, on time.
+        assert!(!p.captured(t0 + ms(30)));
+        assert!(matches!(p.next(t0 + ms(30), true, false), Next::Wait(_)));
+        assert!(!p.captured(t0 + ms(40)), "being too early is not a drop");
+        assert_eq!(
+            p.next(t0 + ms(40), true, false),
+            Next::Submit { again: false }
+        );
+        // A keyframe request does not wait for the frame rate.
+        p.sent(t0 + ms(40));
+        p.captured(t0 + ms(41));
+        assert_eq!(
+            p.next(t0 + ms(41), true, true),
+            Next::Submit { again: false }
+        );
+    }
+
+    #[test]
+    fn a_faster_display_is_thinned_out_evenly() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(60);
+        let mut sent = Vec::new();
+        for i in 0..240u64 {
+            let now = t0 + Duration::from_nanos(i * 1_000_000_000 / 240);
+            p.captured(now);
+            if p.next(now, true, false) == (Next::Submit { again: false }) {
+                p.sent(now);
+                sent.push(i);
+            }
+        }
+        assert_eq!(sent.len(), 60);
+        assert!(sent.windows(2).all(|w| w[1] - w[0] == 4), "{sent:?}");
+    }
+
+    #[test]
+    fn a_still_picture_is_sent_again_ever_more_rarely() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(100);
+        p.captured(t0);
+        p.sent(t0);
+        let (mut now, mut gaps) = (t0, Vec::new());
+        let mut last = t0;
+        while gaps.len() < 8 {
+            now += ms(1);
+            if p.next(now, true, false) == (Next::Submit { again: true }) {
+                p.sent(now);
+                gaps.push((now - last).as_millis());
+                last = now;
+            }
+        }
+        assert_eq!(gaps, [35, 50, 70, 95, 120, 150, 250, 250]);
+        // A keyframe request does not wait for that.
+        assert_eq!(
+            p.next(now + ms(1), true, true),
+            Next::Submit { again: true }
+        );
+        // Without room nothing goes out, keyframe or not.
+        assert!(matches!(p.next(now + ms(900), false, true), Next::Wait(_)));
+        // A new picture starts the row again.
+        p.captured(now + ms(900));
+        assert_eq!(
+            p.next(now + ms(900), true, false),
+            Next::Submit { again: false }
+        );
+        p.sent(now + ms(900));
+        assert_eq!(
+            p.next(now + ms(935), true, false),
+            Next::Submit { again: true }
+        );
+    }
+
+    #[test]
+    fn a_new_encoder_gets_the_last_picture_at_once() {
+        let t0 = Instant::now();
+        let mut p = Pace::new(100);
+        p.captured(t0);
+        p.sent(t0);
+        // The caller asks for a keyframe because the encoder is new.
+        assert_eq!(p.next(t0 + ms(1), true, true), Next::Submit { again: true });
+        // After a new start of the capture its old picture is gone.
+        p.forget();
+        assert!(matches!(p.next(t0 + ms(1), true, true), Next::Wait(_)));
+    }
+
+    #[test]
+    fn one_picture_at_a_time_is_in_the_encoder() {
+        let t0 = Instant::now();
+        let mut f = InFlight::new(t0);
+        assert!(f.room(3, 0, t0));
+        assert!(!f.room(0, 0, t0), "the encoder takes nothing");
+        assert!(!f.room(3, 2, t0), "the viewer is behind");
+        f.submitted(t0, t0);
+        assert!(!f.room(3, 0, t0 + ms(1)));
+        assert_eq!(f.came_out(t0, t0 + ms(8)), Some(ms(8)));
+        assert!(f.room(3, 0, t0 + ms(8)));
+
+        // An encoder that only gives a picture when the next one comes must not stand still.
+        f.submitted(t0 + ms(10), t0 + ms(10));
+        assert!(!f.room(3, 0, t0 + ms(11)));
+        assert!(!f.room(3, 0, t0 + ms(100)));
+        assert!(f.room(3, 0, t0 + ms(111)));
+        for i in 0..5 {
+            let now = t0 + ms(120 + i * 10);
+            f.submitted(now, now);
+            assert!(!f.room(3, 0, now));
+            let before = if i == 0 { t0 + ms(10) } else { now - ms(10) };
+            assert!(f.came_out(before, now + ms(5)).is_some());
+            assert!(f.room(3, 0, now + ms(5)), "and keeps its pace");
+        }
+    }
+
+    #[test]
+    fn an_encoder_may_leave_pictures_out() {
+        let t0 = Instant::now();
+        let mut f = InFlight::new(t0);
+        f.submitted(t0, t0);
+        f.submitted(t0 + ms(100), t0 + ms(100));
+        assert_eq!(f.came_out(t0 + ms(100), t0 + ms(105)), Some(ms(5)));
+        assert!(
+            f.room(1, 0, t0 + ms(105)),
+            "the first will not come any more"
+        );
+        assert_eq!(f.came_out(t0, t0 + ms(106)), None);
+    }
+
+    #[test]
+    fn a_silent_encoder_is_noticed() {
+        // It takes pictures and gives none.
+        let t0 = Instant::now();
+        let mut f = InFlight::new(t0);
+        let stalled = (1..100u64).map(|i| t0 + ms(i * 50)).find(|&now| {
+            if f.room(1, 0, now) {
+                f.submitted(now, now);
+            }
+            f.stalled(1, now)
+        });
+        let after = stalled.expect("never noticed") - t0;
+        assert!(after >= ms(2500) && after <= ms(3500), "{after:?}");
+
+        // It takes no picture.
+        let mut f = InFlight::new(t0);
+        assert!(!f.stalled(0, t0 + ms(100)));
+        assert!(!f.stalled(0, t0 + ms(2400)));
+        assert!(f.stalled(0, t0 + ms(2700)));
+
+        // It worked and then stops.
+        let mut f = InFlight::new(t0);
+        for i in 0..100 {
+            f.submitted(t0 + ms(i * 10), t0 + ms(i * 10));
+            f.came_out(t0 + ms(i * 10), t0 + ms(i * 10 + 5));
+            assert!(!f.stalled(1, t0 + ms(i * 10 + 5)));
+        }
+        let t1 = t0 + ms(1000);
+        assert!(!f.stalled(0, t1));
+        assert!(f.stalled(0, t1 + ms(2600)));
+    }
+
+    #[test]
+    fn a_working_encoder_is_never_called_silent() {
+        let t0 = Instant::now();
+        // A slow one: 300 ms per picture, no credit in between.
+        let mut f = InFlight::new(t0);
+        for i in 0..50 {
+            let now = t0 + ms(i * 300);
+            assert!(!f.stalled(1, now));
+            f.submitted(now, now);
+            assert!(!f.stalled(0, now + ms(150)));
+            f.came_out(now, now + ms(299));
+        }
+        // The viewer is behind for a minute, so nothing is submitted.
+        let t1 = t0 + ms(15_000);
+        assert!((0..60).all(|s| !f.stalled(1, t1 + ms(s * 1000))));
+    }
+
+    #[test]
+    fn a_stream_starts_with_a_complete_keyframe() {
+        assert_eq!(unplayable(true, true, true), None);
+        assert_eq!(unplayable(false, false, false), None);
+        assert_eq!(unplayable(false, true, true), None);
+        assert!(unplayable(true, false, false).is_some());
+        assert!(unplayable(true, true, false).is_some());
+        assert!(unplayable(false, true, false).is_some());
+    }
+
+    #[test]
+    fn a_large_change_of_the_frame_rate_needs_a_new_encoder() {
+        // The rate control divides the bitrate by the rate it was opened with.
+        assert!(!needs_new_encoder(60, 60));
+        assert!(!needs_new_encoder(60, 30));
+        assert!(needs_new_encoder(60, 61));
+        assert!(needs_new_encoder(60, 29));
+        assert!(!needs_new_encoder(u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn only_held_buttons_are_released() {
+        let mut held = HeldButtons::default();
+        assert!(!held.change(0, false), "was never pressed");
+        assert!(held.change(0, true));
+        assert!(!held.change(0, true), "already down");
+        assert!(held.change(4, true));
+        assert!(!held.change(5, true), "there is no such button");
+        assert!(!held.change(255, false));
+        assert_eq!(held.all(), [0, 4]);
+        assert!(held.change(0, false));
+        assert!(!held.change(0, false));
+        assert_eq!(held.all(), [4]);
+    }
+
+    #[test]
+    fn mouse_positions_become_virtual_desktop_coordinates() {
+        let rect = |left, top, width, height| Rect {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        // The pixel Windows puts the pointer on for one of these coordinates.
+        let pixel =
+            |at: i32, lo: i32, size: i32| lo + ((i64::from(at) * i64::from(size)) >> 16) as i32;
+
+        // One display is the whole desktop.
+        let only = rect(0, 0, 2560, 1440);
+        let (x, y) = to_virtual_desktop(0, 0, only, only);
+        assert!((0..65536 / 2560).contains(&x) && (0..65536 / 1440).contains(&y));
+        let (x, y) = to_virtual_desktop(65535, 65535, only, only);
+        assert!((65536 - 65536 / 2560..65536).contains(&x), "{x}");
+        assert!((65536 - 65536 / 1440..65536).contains(&y), "{y}");
+
+        // A second one to its left starts where the desktop starts.
+        let left = rect(-1920, 0, 1920, 1080);
+        let both = rect(-1920, 0, 4480, 1440);
+        let (x, _) = to_virtual_desktop(0, 0, left, both);
+        assert!((0..65536 / 4480).contains(&x), "{x}");
+
+        // Corners and middle reach exactly their pixel, wherever the display is.
+        for (display, desktop) in [
+            (only, only),
+            (left, both),
+            (only, both),
+            (rect(2560, -700, 1080, 1920), rect(-1366, -700, 5006, 2140)),
+            (rect(0, 0, 1366, 768), rect(0, 0, 1366, 768)),
+            (rect(0, 0, 7680, 4320), rect(-7680, -4320, 30720, 12960)),
+            (rect(5, 5, 1, 1), rect(5, 5, 1, 1)),
+        ] {
+            for (nx, ny) in [
+                (0, 0),
+                (65535, 0),
+                (0, 65535),
+                (65535, 65535),
+                (32768, 32768),
+            ] {
+                let (x, y) = to_virtual_desktop(nx, ny, display, desktop);
+                assert!((0..=65535).contains(&x) && (0..=65535).contains(&y));
+                let want = |n: u16, lo: i32, hi: i32| {
+                    f64::from(lo) + f64::from(n) / 65535.0 * f64::from(hi - lo - 1)
+                };
+                let near = |found: i32, want: f64| (f64::from(found) - want).abs() <= 0.5001;
+                let (px, py) = (
+                    pixel(x, desktop.left, desktop.right - desktop.left),
+                    pixel(y, desktop.top, desktop.bottom - desktop.top),
+                );
+                assert!(near(px, want(nx, display.left, display.right)), "{px}");
+                assert!(near(py, want(ny, display.top, display.bottom)), "{py}");
+            }
+        }
+        // A desktop that is gone must not panic.
+        let nothing = rect(0, 0, 0, 0);
+        assert_eq!(to_virtual_desktop(9, 9, nothing, nothing), (0, 0));
     }
 
     #[test]

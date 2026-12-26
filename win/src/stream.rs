@@ -1,0 +1,690 @@
+// One video stream from start to end: what to open, when to encode, and what to do when
+// something fails. It has no Windows calls, so it tests on Linux. `pipeline.rs` gives it the
+// real screen, and its first lines say which threads there are.
+
+use crate::policy::{
+    CaptureChoice, CaptureOrder, EncoderSteps, FIRST_PICTURE, InFlight, KeyframeRequests, Method,
+    Next, Pace, needs_new_encoder, no_encoder_left, unplayable,
+};
+use protocol::media::{
+    EncodedFrame, FrameSink, StreamSettings, VideoCodec, VideoStats, VideoStream,
+    has_parameter_sets,
+};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// So many failures in a row end the stream. "In a row" means without a picture in between.
+const MOST_FAILURES: u32 = 15;
+/// Pause before another try. The first try after a picture comes at once.
+const PAUSE: Duration = Duration::from_millis(300);
+/// How often to look whether the display is still there and as large as before.
+const LOOK: Duration = Duration::from_secs(1);
+/// The longest wait for a picture. Nothing interrupts it, so everything else waits as well: a
+/// keyframe request, a new bitrate and the end of the stream.
+const LONGEST_WAIT: Duration = Duration::from_millis(10);
+/// An encoder that has worked for so long starts with a clean record when it fails.
+const GOOD_WHILE: Duration = Duration::from_secs(60);
+/// The video thread must make a step in this time, `STUCK` times over, or a driver call hangs.
+/// Counted in checks and not by the clock, because a PC that was asleep is not stuck. Opening an
+/// encoder can take a second or two, and closing a broken one takes up to four.
+const CHECK: Duration = Duration::from_secs(1);
+const STUCK: u32 = 10;
+/// How long dropping a stream waits for the video thread. It normally needs a few milliseconds.
+const STOP_LIMIT: Duration = Duration::from_secs(1);
+
+/// Opens the screen, again and again if need be. Lives on the video thread.
+pub trait Machine {
+    type Screen: Screen;
+    fn open(&mut self, method: Method, show_cursor: bool) -> Result<Self::Screen, OpenError>;
+}
+
+pub struct OpenError {
+    pub reason: String,
+    /// The way of capturing failed, so another one may work. False when nothing else would help,
+    /// for example because the display is gone.
+    pub capture: bool,
+}
+
+/// One display that is being captured. It keeps the newest picture.
+pub trait Screen {
+    type Coder: Coder;
+    /// What pictures have after `prepare`. Even numbers.
+    fn size(&self) -> (u32, u32);
+    fn refresh_rate(&self) -> u32;
+    /// The newest picture that was not returned yet, waiting at most `wait` for one.
+    fn next(&mut self, wait: Duration) -> Result<Seen, String>;
+    fn set_cursor(&mut self, show: bool);
+    /// Whether the display is gone or has changed its place or size. Not every way of capturing
+    /// says so by itself.
+    fn moved(&self) -> bool;
+    /// Whether the graphics device is gone. Everything that used it fails then.
+    fn lost(&self) -> bool;
+    fn open_coder(
+        &self,
+        setup: Setup,
+        on_frame: Box<dyn Fn(EncodedFrame) + Send>,
+    ) -> Result<Self::Coder, String>;
+    /// Brings the newest picture into the form the encoder takes, if that is not done yet.
+    fn prepare(&mut self) -> Result<(), String>;
+    /// Gives the last prepared picture to the encoder, also more than once.
+    fn submit(
+        &mut self,
+        coder: &Self::Coder,
+        captured_at: Instant,
+        key: bool,
+    ) -> Result<(), String>;
+}
+
+pub enum Seen {
+    /// A new picture, captured then.
+    Picture(Instant),
+    Nothing,
+    /// The screen has to be opened again.
+    Recreate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Setup {
+    pub codec: VideoCodec,
+    pub software: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+}
+
+/// An open encoder. Nothing comes out of it any more once it is dropped.
+pub trait Coder {
+    /// How many pictures it takes right now.
+    fn credits(&self) -> u32;
+    fn error(&self) -> Option<String>;
+    fn set_bitrate(&self, bps: u32);
+    fn name(&self) -> &str;
+}
+
+/// Starts a stream and returns at once: whatever goes wrong later reaches `FrameSink::failed`.
+///
+/// `hold` runs before anything is opened, and what it returns is dropped at the very end, on the
+/// same thread. `machine` runs on the video thread.
+pub fn start<M, H>(
+    settings: StreamSettings,
+    capture: CaptureChoice,
+    sink: Arc<dyn FrameSink>,
+    hold: impl FnOnce() -> H + Send + 'static,
+    machine: impl FnOnce() -> M + Send + 'static,
+) -> Result<Box<dyn VideoStream>, String>
+where
+    M: Machine + 'static,
+{
+    let wishes = Wishes {
+        bitrate: settings.start_bitrate,
+        fps: settings.fps,
+        show_cursor: settings.show_cursor,
+        key: None,
+    };
+    let control = Arc::new(Control {
+        shared: Mutex::new(Shared {
+            wishes,
+            stats: VideoStats::default(),
+            ended: None,
+        }),
+        changed: Condvar::new(),
+        stop: AtomicBool::new(false),
+        steps: AtomicU64::new(0),
+    });
+    let watched = control.clone();
+    let watch = std::thread::Builder::new()
+        .name("video-watch".into())
+        .spawn(move || {
+            let _hold = hold();
+            let (control, frames) = (watched.clone(), sink.clone());
+            let video = std::thread::Builder::new()
+                .name("video".into())
+                .spawn(move || {
+                    let ended = Ended(control.clone());
+                    let film = Film {
+                        machine: machine(),
+                        control,
+                        sink: frames,
+                        capture: CaptureOrder::new(capture),
+                        encoders: EncoderSteps::new(settings.codec, settings.fallback),
+                        keys: KeyframeRequests::new(),
+                        pace: Pace::new(wishes.fps),
+                        wishes,
+                        failures: 0,
+                    };
+                    let result = film.run();
+                    ended.0.end(result);
+                });
+            let reason = match video {
+                Ok(_) => watched.wait_for_the_end(),
+                Err(e) => Some(format!("Cannot start the video thread: {e}")),
+            };
+            // Whatever the end was, no frame may follow it.
+            watched.stop();
+            if let Some(reason) = reason {
+                sink.failed(reason);
+            }
+            watched.wait_until_ended(STOP_LIMIT);
+        })
+        .map_err(|e| format!("cannot start the video thread: {e}"))?;
+    Ok(Box::new(Stream {
+        control,
+        watch: Some(watch),
+    }))
+}
+
+struct Stream {
+    control: Arc<Control>,
+    watch: Option<JoinHandle<()>>,
+}
+
+impl VideoStream for Stream {
+    fn request_keyframe(&self) {
+        self.control.lock().wishes.key = Some(Instant::now());
+    }
+
+    fn set_bitrate(&self, bps: u32) {
+        self.control.lock().wishes.bitrate = bps;
+    }
+
+    fn set_fps(&self, fps: u32) {
+        self.control.lock().wishes.fps = fps;
+    }
+
+    fn set_show_cursor(&self, show: bool) {
+        self.control.lock().wishes.show_cursor = show;
+    }
+
+    fn stats(&self) -> VideoStats {
+        self.control.lock().stats.clone()
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.control.stop();
+        if let Some(watch) = self.watch.take() {
+            // It waits for nothing longer than STOP_LIMIT once the stop is set.
+            let _ = watch.join();
+        }
+    }
+}
+
+/// What the stream's owner, the watch thread, the video thread and the encoder's thread share.
+struct Control {
+    shared: Mutex<Shared>,
+    /// For `stop` and `Shared::ended`.
+    changed: Condvar,
+    stop: AtomicBool,
+    /// Grows as long as the video thread gets on.
+    steps: AtomicU64,
+}
+
+struct Shared {
+    wishes: Wishes,
+    stats: VideoStats,
+    /// How the video thread ended. The error is for the viewer.
+    ended: Option<Result<(), String>>,
+}
+
+/// What the viewer wants now.
+#[derive(Clone, Copy)]
+struct Wishes {
+    bitrate: u32,
+    fps: u32,
+    show_cursor: bool,
+    /// When a keyframe was last asked for, until the video thread has seen it.
+    key: Option<Instant>,
+}
+
+impl Control {
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stop(&self) {
+        // Under the lock, so that nobody who is about to wait misses it.
+        let _shared = self.lock();
+        self.stop.store(true, Ordering::Relaxed);
+        self.changed.notify_all();
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn step(&self) {
+        self.steps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn end(&self, result: Result<(), String>) {
+        self.lock().ended.get_or_insert(result);
+        self.changed.notify_all();
+    }
+
+    /// Returns early when the stream is stopped.
+    fn pause(&self, time: Duration) {
+        let _ = self
+            .changed
+            .wait_timeout_while(self.lock(), time, |_| !self.stopped());
+    }
+
+    fn wait_until_ended(&self, limit: Duration) {
+        let _ = self
+            .changed
+            .wait_timeout_while(self.lock(), limit, |shared| shared.ended.is_none());
+    }
+
+    /// Waits until the stream is stopped, which gives None, or has failed.
+    fn wait_for_the_end(&self) -> Option<String> {
+        let mut shared = self.lock();
+        let (mut steps, mut without) = (0, 0);
+        loop {
+            if self.stopped() {
+                return None;
+            }
+            if let Some(ended) = &shared.ended {
+                return ended.clone().err();
+            }
+            let (guard, wait) = self
+                .changed
+                .wait_timeout(shared, CHECK)
+                .unwrap_or_else(PoisonError::into_inner);
+            shared = guard;
+            if !wait.timed_out() {
+                continue;
+            }
+            let now = self.steps.load(Ordering::Relaxed);
+            without = if now == steps { without + 1 } else { 0 };
+            steps = now;
+            if without == STUCK {
+                return Some("Windows or the graphics driver does not respond".into());
+            }
+        }
+    }
+}
+
+/// Makes sure the watch thread hears of the end when the video thread panics.
+struct Ended(Arc<Control>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.end(Err("The video stopped unexpectedly".into()));
+    }
+}
+
+/// The video thread's work.
+struct Film<M> {
+    machine: M,
+    control: Arc<Control>,
+    sink: Arc<dyn FrameSink>,
+    capture: CaptureOrder,
+    encoders: EncoderSteps,
+    keys: KeyframeRequests,
+    pace: Pace,
+    wishes: Wishes,
+    /// In a row, see `MOST_FAILURES`.
+    failures: u32,
+}
+
+/// Why the screen that was open is not filmed any longer.
+enum Cut {
+    Stopped,
+    /// The display is gone or has another size. Normal, unless it goes on like that.
+    Changed,
+    Failed(String),
+    /// Nothing is left to try.
+    GiveUp(String),
+}
+
+impl<M: Machine> Film<M> {
+    /// Ends when the stream is stopped, or with the reason why there can be no video.
+    fn run(mut self) -> Result<(), String> {
+        while !self.control.stopped() {
+            self.control.step();
+            let method = self.capture.method();
+            let cut = match self.machine.open(method, self.wishes.show_cursor) {
+                Ok(mut screen) => {
+                    self.control.lock().stats.capture = method.as_str().into();
+                    self.film(&mut screen)
+                }
+                Err(e) => {
+                    if e.capture {
+                        self.capture.failed();
+                    }
+                    Cut::Failed(e.reason)
+                }
+            };
+            self.control.lock().stats.capture.clear();
+            match cut {
+                Cut::Stopped => break,
+                Cut::GiveUp(reason) => return Err(reason),
+                Cut::Failed(reason) => self.failure(reason)?,
+                Cut::Changed if self.failures == 0 => self.failures = 1,
+                Cut::Changed => self.failure("The display keeps changing".into())?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts a failure and pauses. An error means that it was one too many.
+    fn failure(&mut self, reason: String) -> Result<(), String> {
+        self.failures += 1;
+        self.control.lock().stats.error.clone_from(&reason);
+        if self.failures >= MOST_FAILURES {
+            return Err(reason);
+        }
+        if self.failures > 1 {
+            self.control.pause(PAUSE);
+        }
+        Ok(())
+    }
+
+    /// Captures and encodes until something about the screen has to change.
+    fn film(&mut self, screen: &mut M::Screen) -> Cut {
+        let mut encoder: Option<Encoding<<M::Screen as Screen>::Coder>> = None;
+        self.pace.forget();
+        let mut captured_at = Instant::now();
+        let mut looked = captured_at;
+        // Whether the first picture has come, and when the wait for it began.
+        let (mut seen, mut waiting) = (false, None);
+        loop {
+            if self.control.stopped() {
+                return Cut::Stopped;
+            }
+            self.control.step();
+            let now = Instant::now();
+            self.take_wishes(screen);
+            if now.saturating_duration_since(looked) >= LOOK {
+                looked = now;
+                if screen.moved() {
+                    return Cut::Changed;
+                }
+            }
+
+            // The bitrate is for this many frames a second, and the display gives no more.
+            let fps = self.wishes.fps.min(screen.refresh_rate()).max(1);
+            if encoder
+                .as_ref()
+                .is_some_and(|e| needs_new_encoder(e.fps, fps))
+            {
+                encoder = None;
+            }
+            // Opened before the first picture is there, so that it does not wait for this.
+            let running = match &mut encoder {
+                Some(running) => running,
+                None => match self.open_encoder(screen, fps) {
+                    Ok(running) => encoder.insert(running),
+                    Err(reason) => match self.encoder_failed(screen, false, reason) {
+                        Some(cut) => return cut,
+                        None => continue,
+                    },
+                },
+            };
+            let works = running.works();
+            if works {
+                self.failures = 0;
+                if now.saturating_duration_since(running.opened) >= GOOD_WHILE {
+                    self.encoders.worked();
+                }
+            }
+            if let Some(reason) = running.problem(now) {
+                encoder = None;
+                match self.encoder_failed(screen, works, reason) {
+                    Some(cut) => return cut,
+                    None => continue,
+                }
+            }
+            running.set_bitrate(self.wishes.bitrate);
+
+            let room = running.room(self.sink.backlog(), now);
+            let key = running.fresh || self.keys.due(now);
+            let wait = match self.pace.next(now, room, key) {
+                Next::Submit { again } => {
+                    if let Err(reason) = screen.prepare() {
+                        return if screen.lost() {
+                            self.device_lost(works)
+                        } else {
+                            Cut::Failed(reason)
+                        };
+                    }
+                    let at = if again { now } else { captured_at };
+                    if let Err(reason) = running.submit(screen, at, now, key) {
+                        encoder = None;
+                        match self.encoder_failed(screen, works, reason) {
+                            Some(cut) => return cut,
+                            None => continue,
+                        }
+                    }
+                    self.pace.sent(now);
+                    if key {
+                        self.keys.submitted(now);
+                    }
+                    continue;
+                }
+                Next::Wait(wait) => wait.min(LONGEST_WAIT),
+            };
+
+            let since = *waiting.get_or_insert(now);
+            match screen.next(wait) {
+                Ok(Seen::Picture(at)) => {
+                    seen = true;
+                    captured_at = at;
+                    if self.pace.captured(at) {
+                        self.control.lock().stats.frames_dropped += 1;
+                    }
+                }
+                Ok(Seen::Nothing) if !seen && since.elapsed() >= FIRST_PICTURE => {
+                    let method = self.capture.method().as_str();
+                    self.capture.failed();
+                    return Cut::Failed(format!("{method} gave no picture of the screen"));
+                }
+                Ok(Seen::Nothing) => {}
+                Ok(Seen::Recreate) if screen.lost() => return self.device_lost(works),
+                Ok(Seen::Recreate) => return Cut::Changed,
+                Err(reason) => return Cut::Failed(reason),
+            }
+        }
+    }
+
+    fn take_wishes(&mut self, screen: &mut M::Screen) {
+        let new = {
+            let mut shared = self.control.lock();
+            shared.stats.fps = shared.wishes.fps;
+            shared.stats.target_bitrate = shared.wishes.bitrate;
+            let key = shared.wishes.key.take();
+            Wishes {
+                key,
+                ..shared.wishes
+            }
+        };
+        if new.show_cursor != self.wishes.show_cursor {
+            screen.set_cursor(new.show_cursor);
+        }
+        if new.fps != self.wishes.fps {
+            self.pace.set_fps(new.fps);
+        }
+        if let Some(asked) = new.key {
+            self.keys.ask(asked);
+        }
+        self.wishes = new;
+    }
+
+    /// The encoder did not open or stopped working. None: go on with the next one.
+    fn encoder_failed(&mut self, screen: &M::Screen, worked: bool, reason: String) -> Option<Cut> {
+        if screen.lost() {
+            return Some(self.device_lost(worked));
+        }
+        let codec = self.encoders.codec();
+        if !self.encoders.failed() {
+            return Some(Cut::GiveUp(no_encoder_left(codec, &reason)));
+        }
+        self.failure(reason).err().map(Cut::GiveUp)
+    }
+
+    /// The device is gone, and everything on it. If the encoder never gave a picture, it may be
+    /// what crashed the driver, so the next one is tried.
+    fn device_lost(&mut self, encoder_worked: bool) -> Cut {
+        const REASON: &str = "The graphics driver stopped working";
+        let codec = self.encoders.codec();
+        if !encoder_worked && !self.encoders.failed() {
+            return Cut::GiveUp(no_encoder_left(codec, REASON));
+        }
+        Cut::Failed(REASON.into())
+    }
+
+    fn open_encoder(
+        &self,
+        screen: &M::Screen,
+        fps: u32,
+    ) -> Result<Encoding<<M::Screen as Screen>::Coder>, String> {
+        let (width, height) = screen.size();
+        let setup = Setup {
+            codec: self.encoders.codec(),
+            software: self.encoders.software(),
+            width,
+            height,
+            fps,
+            bitrate: self.wishes.bitrate,
+        };
+        let opened = Instant::now();
+        let work = Arc::new(Mutex::new(Work {
+            inside: InFlight::new(opened),
+            works: false,
+            problem: None,
+        }));
+        let on_frame = {
+            let (work, control, sink) = (work.clone(), self.control.clone(), self.sink.clone());
+            move |frame| deliver(frame, &work, &control, &*sink)
+        };
+        let coder = screen.open_coder(setup, Box::new(on_frame))?;
+        // Opening takes a while, which is not the encoder being silent.
+        lock(&work).inside = InFlight::new(Instant::now());
+        {
+            let stats = &mut self.control.lock().stats;
+            stats.backend = coder.name().into();
+            stats.hardware = !setup.software;
+            stats.codec = Some(setup.codec);
+            (stats.width, stats.height) = (width, height);
+        }
+        Ok(Encoding {
+            coder,
+            work,
+            control: self.control.clone(),
+            fps,
+            bitrate: setup.bitrate,
+            opened,
+            fresh: true,
+        })
+    }
+}
+
+/// An open encoder and what is known about it.
+struct Encoding<C> {
+    coder: C,
+    work: Arc<Mutex<Work>>,
+    control: Arc<Control>,
+    fps: u32,
+    bitrate: u32,
+    opened: Instant,
+    /// No picture was submitted yet. The first one has to become a keyframe.
+    fresh: bool,
+}
+
+/// Shared with the encoder's thread.
+struct Work {
+    inside: InFlight,
+    /// A picture came out that the viewer can play.
+    works: bool,
+    /// Something wrong with what came out. Nothing goes to the viewer from then on.
+    problem: Option<String>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<C: Coder> Encoding<C> {
+    fn works(&self) -> bool {
+        lock(&self.work).works
+    }
+
+    /// Why this encoder has to be replaced.
+    fn problem(&self, now: Instant) -> Option<String> {
+        if let Some(error) = self.coder.error() {
+            return Some(error);
+        }
+        let credits = self.coder.credits();
+        let mut work = lock(&self.work);
+        if work.inside.stalled(credits, now) {
+            return Some("the encoder stopped giving pictures".into());
+        }
+        work.problem.clone()
+    }
+
+    fn set_bitrate(&mut self, bitrate: u32) {
+        if bitrate != self.bitrate {
+            self.bitrate = bitrate;
+            self.coder.set_bitrate(bitrate);
+        }
+    }
+
+    fn room(&self, backlog: usize, now: Instant) -> bool {
+        let credits = self.coder.credits();
+        lock(&self.work).inside.room(credits, backlog, now)
+    }
+
+    fn submit<S: Screen<Coder = C>>(
+        &mut self,
+        screen: &mut S,
+        captured_at: Instant,
+        now: Instant,
+        key: bool,
+    ) -> Result<(), String> {
+        // Before the call, because the encoder can be faster than the return from it.
+        lock(&self.work).inside.submitted(captured_at, now);
+        screen.submit(&self.coder, captured_at, key)?;
+        self.fresh = false;
+        Ok(())
+    }
+}
+
+impl<C> Drop for Encoding<C> {
+    fn drop(&mut self) {
+        let stats = &mut self.control.lock().stats;
+        stats.backend.clear();
+        stats.hardware = false;
+        stats.codec = None;
+    }
+}
+
+/// Passes a frame to the viewer. Runs on the encoder's thread.
+fn deliver(frame: EncodedFrame, work: &Mutex<Work>, control: &Control, sink: &dyn FrameSink) {
+    let took = {
+        let mut work = lock(work);
+        let took = work.inside.came_out(frame.captured_at, frame.encoded_at);
+        if work.problem.is_some() || control.stopped() {
+            return;
+        }
+        let sets = frame.key && has_parameter_sets(frame.codec, &frame.data);
+        if let Some(problem) = unplayable(!work.works, frame.key, sets) {
+            work.problem = Some(problem.into());
+            return;
+        }
+        work.works = true;
+        took
+    };
+    {
+        let stats = &mut control.lock().stats;
+        stats.frames_encoded += 1;
+        stats.encode_seconds += took.unwrap_or_default().as_secs_f64();
+    }
+    sink.frame(frame);
+}
+
+#[cfg(test)]
+#[path = "stream_tests.rs"]
+mod tests;

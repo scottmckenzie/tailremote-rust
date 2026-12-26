@@ -249,11 +249,6 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 use windows::Win32::Graphics::Gdi::{GetPixel, HDC};
 
-// The one time limit of all tests.
-#[cfg(test)]
-#[path = "../../net/tests/common/patience.rs"]
-mod patience;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,7 +268,7 @@ mod tests {
         WindowFromPoint,
     };
 
-    use super::patience::PATIENCE;
+    use crate::patience::PATIENCE;
 
     const BLACK: u32 = 0x0000_0000;
     const WHITE_PIXEL: u32 = 0x00FF_FFFF;

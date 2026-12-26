@@ -1,6 +1,6 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-// Everything except `policy` needs Windows APIs; `policy` stays portable so it tests on Linux.
+// Everything except `policy` and `stream` needs Windows APIs. Those two test on Linux too.
 #[cfg(windows)]
 pub mod capture;
 #[cfg(windows)]
@@ -16,8 +16,14 @@ pub mod flash;
 pub mod policy;
 #[cfg(windows)]
 pub mod selftest;
+pub mod stream;
 #[cfg(windows)]
 mod sys;
+
+// The one time limit of all tests.
+#[cfg(test)]
+#[path = "../../net/tests/common/patience.rs"]
+mod patience;
 
 #[cfg(windows)]
 pub use sys::{exit, init};
