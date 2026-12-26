@@ -503,7 +503,7 @@ This code runs only on the PC. On Linux the check is that it compiles without wa
 ```yaml
 actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1        # v7.0.1
 actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9           # v6.1.0
-actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+https://data.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5 (the github.com one refuses Forgejo)
 ```
 
 - [ ] **Step 6: `docs/stage-1-test.md`:** the steps in Task 11, written for Scott, including this firewall rule for an administrator PowerShell and the command that removes it:

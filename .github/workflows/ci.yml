@@ -43,8 +43,8 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
-    # Cold, on the ARM64 runner (11 times slower than a PC, two jobs at a time): about 7 min of
-    # clippy, 20 of building the tests, 5 of running them. With the caches about 8 min.
+    # Run 2, cold, on the ARM64 runner (4 CPUs, two jobs at a time): 28 min in all, of which
+    # 12 min building the tests after clippy.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -145,9 +145,9 @@ jobs:
 
   windows:
     runs-on: ubuntu-latest
-    # Cold on the ARM64 runner: about 10 min to build cargo-xwin, 10 to fetch and unpack Microsoft's
-    # files, 6 of clippy, 12 for the release build. With the caches about 20 min. No cache of
-    # target/: the program that is shipped must not come from old build output.
+    # Run 2, cold, on the ARM64 runner: 14 min to build cargo-xwin, under 9 to fetch and unpack
+    # Microsoft's files, 12 of clippy, 13 for the release build. No cache of target/: the
+    # program that is shipped must not come from old build output.
     timeout-minutes: 90
     env:
       # Only this machine type of Microsoft's files is fetched, and every cargo xwin call uses it.
@@ -220,8 +220,11 @@ jobs:
       - name: Release build, size and imports
         run: tools/size.sh
         timeout-minutes: 30
+      # Forgejo's own copy of upload-artifact, by full URL, pinned to its tag v5. The one from
+      # github.com (v4 and later) refuses every other server (GHESNotSupportedError); Forgejo's
+      # copy has that check removed. The inputs below are the same in both.
       - name: Upload the program
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: https://data.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
         with:
           name: ${{ env.PROGRAM_NAME }}
           path: target/x86_64-pc-windows-msvc/release/tailremote.exe
@@ -230,8 +233,8 @@ jobs:
 
   wine:
     runs-on: ubuntu-latest
-    # Cold on the ARM64 runner: as `windows` up to the fetch, then about 25 min of building the
-    # tests. With the caches about 8 min.
+    # Run 2, cold, on the ARM64 runner: 46 min in all (it shared the runner), of which 14 min
+    # building the tests; the 174 tests run in about 25 s.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
