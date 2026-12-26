@@ -278,6 +278,12 @@ mod tests {
                 .expect("PostMessageW");
         }
 
+        fn wait_for_pixel(&self, x: i32, y: i32, colour: u32) {
+            wait_for(&format!("the colour {colour:06x} at {x},{y}"), || {
+                self.pixel(x, y) == colour
+            });
+        }
+
         fn wait_for_centre(&self, colour: u32) {
             wait_for(&format!("the colour {colour:06x}"), || {
                 self.centre_pixel() == colour
@@ -355,9 +361,11 @@ mod tests {
         // SAFETY: plain calls on a window of this program.
         let style = unsafe { GetWindowLongW(flash.window, GWL_EXSTYLE) } as u32;
         assert_ne!(style & WS_EX_TOPMOST.0, 0, "not topmost");
-        // SAFETY: a plain call.
-        let front = unsafe { GetForegroundWindow() };
-        assert_eq!(front, flash.window, "not in front");
+        // The thread takes the front and the focus after it has shown the window.
+        wait_for("the window in front", || {
+            // SAFETY: a plain call.
+            unsafe { GetForegroundWindow() == flash.window }
+        });
         flash.escape().expect("run_flash");
     }
 
@@ -366,10 +374,12 @@ mod tests {
         let flash = Flash::start();
         let rect = flash.rect();
         flash.wait_for_centre(BLACK);
-        assert_eq!(flash.pixel(0, 0), BLACK);
-        assert_eq!(
-            flash.pixel(rect.right - rect.left - 1, rect.bottom - rect.top - 1),
-            BLACK
+        // The first paint may come after the window is shown.
+        flash.wait_for_pixel(0, 0, BLACK);
+        flash.wait_for_pixel(
+            rect.right - rect.left - 1,
+            rect.bottom - rect.top - 1,
+            BLACK,
         );
         flash.escape().expect("run_flash");
     }
