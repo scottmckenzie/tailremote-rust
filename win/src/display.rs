@@ -8,7 +8,9 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
     QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HMODULE, LUID, RECT};
+use windows::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HMODULE, LPARAM, LUID, RECT,
+};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
@@ -21,12 +23,12 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIFactory4, IDXGIFactory6, IDXGIOutput1, IDXGIOutput6,
 };
 use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITORINFO,
-    MONITORINFOEXW,
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW,
+    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-use windows::core::{Interface, PCWSTR};
+use windows::core::{BOOL, Interface, PCWSTR};
 
 pub struct Display {
     /// `id` is "DISPLAY1": the Windows name without the `\\.\` in front.
@@ -83,6 +85,24 @@ pub(crate) fn find(id: &str) -> Result<Display, String> {
         .into_iter()
         .find(|d| d.info.id == id)
         .ok_or_else(|| format!("{id} is gone"))
+}
+
+/// The handle of the display with this id. A quick question, because it is only about names and
+/// not about graphics cards.
+pub(crate) fn monitor(id: &str) -> Option<HMONITOR> {
+    unsafe extern "system" fn note(monitor: HMONITOR, _: HDC, _: *mut RECT, found: LPARAM) -> BOOL {
+        // SAFETY: this is the vector below, and nobody else uses it during the call.
+        unsafe { (*(found.0 as *mut Vec<HMONITOR>)).push(monitor) };
+        true.into()
+    }
+    let mut found: Vec<HMONITOR> = Vec::new();
+    let list = LPARAM((&raw mut found) as isize);
+    // SAFETY: Windows calls `note` only before this returns, with the pointer to the live local.
+    // When it fails, the list is empty or not complete, and the display counts as gone.
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(note), list) };
+    found
+        .into_iter()
+        .find(|monitor| place(*monitor).is_some_and(|(name, _)| name == id))
 }
 
 /// Id and place of a display. A quick question, unlike `displays`. None when it is gone; after

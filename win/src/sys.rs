@@ -35,9 +35,11 @@ pub fn init() {
     let _ = result;
 }
 
-/// Ends the program at once. A normal exit runs the clean-up code of the graphics drivers, which
+/// Ends the program at once, with no mouse button held down. A normal exit runs the clean-up code of the graphics drivers, which
 /// can wait forever for a driver thread that was left behind.
 pub fn exit(code: u8) -> ! {
+    // Kept, so that no viewer presses one again.
+    std::mem::forget(crate::mouse::lift_all());
     // SAFETY: the pseudo handle of this process is always valid and needs no closing.
     let _ = unsafe { TerminateProcess(GetCurrentProcess(), u32::from(code)) };
     std::process::exit(i32::from(code))

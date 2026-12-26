@@ -1,11 +1,13 @@
 // Moves the pointer and presses the mouse buttons for a viewer.
 
-use crate::display::{find, place};
+use crate::display::{monitor, place};
 use crate::policy::{HeldButtons, Rect, to_virtual_desktop};
 use protocol::input::{InputMessage, MoveOrder};
 use protocol::media::InputSink;
+use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
@@ -16,9 +18,38 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     XBUTTON1, XBUTTON2,
 };
+use windows::core::BOOL;
 
-/// How often to look for a display that is gone. The search takes some milliseconds.
+/// How often to look for a display that is gone.
 const SEARCH_PAUSE: Duration = Duration::from_secs(1);
+
+/// The buttons that this program holds down for all its viewers together: bit n for button n.
+/// Whoever presses or releases one has the lock meanwhile.
+static DOWN: Mutex<u8> = Mutex::new(0);
+
+fn down() -> MutexGuard<'static, u8> {
+    DOWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Lifts everything this program holds down, for an end of the program at which no `Mouse` is
+/// dropped. Nothing is pressed again as long as the caller keeps the result.
+pub(crate) fn lift_all() -> MutexGuard<'static, u8> {
+    let mut down = down();
+    for button in 0..u8::BITS as u8 {
+        if *down & (1 << button) != 0 && send(&[button_event(button, false)]) {
+            *down &= !(1 << button);
+        }
+    }
+    down
+}
+
+/// Windows calls this on a thread of its own when someone presses Ctrl+C or closes the console,
+/// and then ends the program.
+unsafe extern "system" fn console_ends(_event: u32) -> BOOL {
+    std::mem::forget(lift_all());
+    // Not dealt with, so that Windows' own answer follows, which is the end.
+    false.into()
+}
 
 /// The mouse of one viewer, who sees one display. Dropping it lifts what it holds down.
 pub struct Mouse {
@@ -32,9 +63,16 @@ pub struct Mouse {
 
 impl Mouse {
     pub fn new(display_id: &str) -> Result<Self, String> {
+        static HANDLER: Once = Once::new();
+        HANDLER.call_once(|| {
+            // SAFETY: the function never goes away. Without a console, where this can fail,
+            // there is no Ctrl+C either.
+            let _ = unsafe { SetConsoleCtrlHandler(Some(console_ends), true) };
+        });
+        let monitor = monitor(display_id).ok_or_else(|| format!("{display_id} is gone"))?;
         Ok(Self {
             id: display_id.into(),
-            monitor: find(display_id)?.monitor.0 as isize,
+            monitor: monitor.0 as isize,
             searched: Instant::now(),
             order: MoveOrder::default(),
             held: HeldButtons::default(),
@@ -52,7 +90,7 @@ impl Mouse {
                 return None;
             }
             self.searched = Instant::now();
-            self.monitor = find(&self.id).ok()?.monitor.0 as isize;
+            self.monitor = monitor(&self.id)?.0 as isize;
             known(self.monitor, &self.id)
         })
     }
@@ -69,11 +107,9 @@ impl Mouse {
         // Without its place a press would hit whatever is under the pointer. A release must
         // come through all the same.
         let press = (!down || movement.is_some()) && self.held.change(button, down);
-        let events: Vec<INPUT> = movement
-            .into_iter()
-            .chain(press.then(|| button_event(button, down)))
-            .collect();
-        if !send(&events) && press {
+        if !press {
+            send(movement.as_slice());
+        } else if !change(button, down, movement) {
             self.held.change(button, !down);
         }
     }
@@ -103,7 +139,7 @@ impl InputSink for Mouse {
 
     fn release_all(&mut self) {
         for button in self.held.all() {
-            if send(&[button_event(button, false)]) {
+            if change(button, false, None) {
                 self.held.change(button, false);
             }
         }
@@ -132,6 +168,22 @@ fn desktop() -> Rect {
         right: left + width,
         bottom: top + height,
     }
+}
+
+/// Presses or releases a button, right after the movement. False when Windows refuses.
+fn change(button: u8, press: bool, movement: Option<INPUT>) -> bool {
+    let mut down = down();
+    let events: Vec<INPUT> = movement
+        .into_iter()
+        .chain([button_event(button, press)])
+        .collect();
+    let sent = send(&events);
+    if sent && press {
+        *down |= 1 << button;
+    } else if sent {
+        *down &= !(1 << button);
+    }
+    sent
 }
 
 /// `button` is one of the five the protocol lets through.
@@ -179,7 +231,12 @@ mod tests {
     use crate::display::displays;
     use crate::patience::PATIENCE;
     use crate::testing::one_at_a_time;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
     use windows::Win32::Foundation::POINT;
+    use windows::Win32::System::Console::{CTRL_C_EVENT, GenerateConsoleCtrlEvent};
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VIRTUAL_KEY, VK_XBUTTON1, VK_XBUTTON2,
     };
@@ -282,6 +339,88 @@ mod tests {
         let still_down = is_down(VK_XBUTTON2);
         send(&[button_event(4, false)]);
         assert!(still_down, "X2 was not ours to release");
+    }
+
+    fn press_x1(mouse: &mut Mouse) {
+        mouse.handle(&InputMessage::MouseButton {
+            button: 3,
+            down: true,
+            x: 0,
+            y: 0,
+            seq: 1,
+        });
+    }
+
+    #[test]
+    fn the_end_of_the_program_lifts_the_buttons() {
+        let _turn = one_at_a_time();
+        let display = displays().into_iter().next().expect("a display");
+        let mut mouse = Mouse::new(&display.info.id).unwrap();
+        press_x1(&mut mouse);
+        wait_until(true, || is_down(VK_XBUTTON1), "X1 after the press");
+        // Someone at the PC holds X2.
+        assert!(send(&[button_event(4, true)]));
+        wait_until(true, || is_down(VK_XBUTTON2), "X2 pressed at the PC");
+        let end = lift_all();
+        wait_until(false, || is_down(VK_XBUTTON1), "X1 at the end");
+        let still_down = is_down(VK_XBUTTON2);
+        send(&[button_event(4, false)]);
+        assert!(still_down, "X2 was not ours to release");
+        assert_eq!(*end, 0);
+    }
+
+    /// What `ctrl_c_lifts_the_buttons` starts as a program of its own.
+    #[test]
+    #[ignore = "ends the program"]
+    fn presses_a_button_and_then_ctrl_c() {
+        crate::init();
+        let display = displays().into_iter().next().expect("a display");
+        let mut mouse = Mouse::new(&display.info.id).unwrap();
+        press_x1(&mut mouse);
+        println!("\npressed");
+        std::io::stdout().flush().unwrap();
+        std::io::stdin().read_line(&mut String::new()).unwrap();
+        // Whoever started the tests may have switched Ctrl+C off, and programs inherit that.
+        // SAFETY: a plain call without pointers.
+        unsafe { SetConsoleCtrlHandler(None, false) }.expect("SetConsoleCtrlHandler");
+        // SAFETY: a plain call. Zero is everything on this console, which is this program.
+        unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) }.expect("GenerateConsoleCtrlEvent");
+        std::thread::sleep(PATIENCE);
+    }
+
+    #[test]
+    fn ctrl_c_lifts_the_buttons() {
+        let _turn = one_at_a_time();
+        let mut program = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mouse::tests::presses_a_button_and_then_ctrl_c"])
+            .args(["--ignored", "--nocapture"])
+            // On a console of its own that nobody sees.
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(program.stdout.take().unwrap()).lines();
+        let pressed = lines.any(|line| line.unwrap() == "pressed");
+        if pressed {
+            wait_until(true, || is_down(VK_XBUTTON1), "X1 after the press");
+        }
+        program.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let code = program.wait().unwrap().code();
+        let rest: Vec<String> = lines.map_while(Result::ok).collect();
+        assert!(pressed, "{rest:?}");
+        // STATUS_CONTROL_C_EXIT, so it was not an end of its own making.
+        assert_eq!(code.map(|c| c as u32), Some(0xC000_013A), "{rest:?}");
+        wait_until(false, || is_down(VK_XBUTTON1), "X1 after the end");
+    }
+
+    #[test]
+    fn a_display_is_found_by_its_name() {
+        crate::init();
+        for display in displays() {
+            assert_eq!(monitor(&display.info.id), Some(display.monitor));
+        }
+        assert_eq!(monitor("DISPLAY"), None);
     }
 
     #[test]
