@@ -19,7 +19,14 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     IDXGIOutputDuplication, IDXGIResource,
 };
+use windows::Win32::Graphics::Gdi::{
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
+};
 use windows::core::Interface;
+
+/// How long the first picture may take by itself, and the pause between two calls of `nudge`.
+const FIRST_WAIT: Duration = Duration::from_millis(50);
+const NUDGE_PAUSE: Duration = Duration::from_millis(500);
 
 pub struct Dxgi {
     /// None only while dropping.
@@ -31,6 +38,10 @@ pub struct Dxgi {
     height: u32,
     /// None until the first frame has come.
     first: Option<First>,
+    /// Screen updates that Windows counted, see `updates`.
+    updates: u64,
+    /// When to ask the windows to draw. None once there was a picture.
+    nudge_at: Option<Instant>,
 }
 
 /// What Windows said about the first frame after `DuplicateOutput`, for the self-test.
@@ -76,11 +87,38 @@ impl Dxgi {
             width: mode.Width,
             height: mode.Height,
             first: None,
+            updates: 0,
+            nudge_at: Some(Instant::now() + FIRST_WAIT),
         })
     }
 
     pub(crate) fn first(&self) -> Option<First> {
         self.first
+    }
+
+    /// How many updates of the screen Windows put into the frames so far. More than there were
+    /// frames means that this program was too slow to take them all.
+    pub(crate) fn updates(&self) -> u64 {
+        self.updates
+    }
+
+    /// Windows only has a picture to give once something is drawn, and on a desktop that stands
+    /// still nothing is. So the desktop and the windows get the message to draw themselves again.
+    fn nudge(&mut self) {
+        if self.nudge_at.is_none_or(|at| Instant::now() < at) {
+            return;
+        }
+        self.nudge_at = Some(Instant::now() + NUDGE_PAUSE);
+        // SAFETY: a plain call without pointers; no window means the desktop. When it fails,
+        // the wait for the first picture ends without one, which the caller handles.
+        let _ = unsafe {
+            RedrawWindow(
+                None,
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            )
+        };
     }
 
     /// Copies the desktop. False when its size is no longer the one we opened with.
@@ -117,22 +155,26 @@ impl Capture for Dxgi {
         // SAFETY: both pointers are to live locals; `desktop` receives an owned reference.
         match unsafe { duplication.AcquireNextFrame(wait, &mut info, &mut desktop) } {
             Ok(()) => {}
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(Captured::Nothing),
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                self.nudge();
+                return Ok(Captured::Nothing);
+            }
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST || device_lost(&e) => {
                 return Ok(Captured::Recreate);
             }
             Err(e) => return Err(failed("AcquireNextFrame", &e)),
         }
         let time = info.LastPresentTime;
-        // Zero means that only the mouse pointer changed. The first frame counts all the same:
-        // on a desktop that stands still no other would follow. Upstream does not look at the
-        // time at all and takes every frame.
-        let pointer_only = time == 0 && self.first.is_some();
+        // Zero means that the picture did not change, only the mouse pointer. In the first frame
+        // it means that there is no picture yet: that one can be black. Upstream does not look
+        // at the time and takes every frame.
+        let no_picture = time == 0;
+        self.updates += u64::from(info.AccumulatedFrames);
         self.first.get_or_insert(First {
-            present_time_zero: time == 0,
+            present_time_zero: no_picture,
             accumulated_frames: info.AccumulatedFrames,
         });
-        let copied = if pointer_only {
+        let copied = if no_picture {
             Ok(true)
         } else {
             self.copy(desktop)
@@ -143,15 +185,17 @@ impl Capture for Dxgi {
         match copied {
             Err(e) => Err(e),
             Ok(false) => Ok(Captured::Recreate),
-            Ok(true) if pointer_only => Ok(Captured::Nothing),
-            Ok(true) => Ok(Captured::Frame {
-                texture: self.copy.clone(),
-                captured_at: if time == 0 {
-                    Instant::now()
-                } else {
-                    clock::from_qpc(time)
-                },
-            }),
+            Ok(true) if no_picture => {
+                self.nudge();
+                Ok(Captured::Nothing)
+            }
+            Ok(true) => {
+                self.nudge_at = None;
+                Ok(Captured::Frame {
+                    texture: self.copy.clone(),
+                    captured_at: clock::from_qpc(time),
+                })
+            }
         }
     }
 

@@ -288,6 +288,11 @@ fn one_keyframe() -> &'static [u8] {
 // ---- Tests
 
 #[test]
+fn this_system_can_make_a_certificate() {
+    assert!(net::can_make_certificate());
+}
+
+#[test]
 fn streams_video() {
     let spy = Spy::new();
     let (session, mut viewer) = connect(spy.clone());

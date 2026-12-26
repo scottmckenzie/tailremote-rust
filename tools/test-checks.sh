@@ -3,16 +3,23 @@
 # way: how many tests each program must run, and what a complete self-test report looks like.
 # Needs bash 4 and the repository root as the current directory.
 
-# At least this many tests must run in each program. An empty run must not pass. A program that is
-# not listed still runs, but nothing says how many tests it must have. These are the counts of a
-# Windows build with `net/fake`; tests for Linux only are not in them.
-declare -A expected=([net]=55 [routes]=33 [session]=33 [protocol]=16 [tailremote]=24 [win]=29)
+# At least this many tests must run in each program, skipped ones included. An empty run must not
+# pass. A program that is not listed still runs, but nothing says how many tests it must have. These
+# are the counts of a Windows build with `net/fake`; tests for Linux only are not in them.
+declare -A expected=([net]=55 [routes]=33 [session]=34 [protocol]=16 [tailremote]=24 [win]=73)
 declare -A found=()
 total=0
 
-# Judges one test program and prints one line. Returns 1 if it failed. Adds to `total`.
+# Prints a line for each test that this machine cannot do. The test harness knows only passed and
+# failed and counts them as passed, so they say it themselves (win/src/testing.rs).
+skipped_tests() { # output file; what went to stderr may be in the same name with .err
+    cat "$1" "$1.err" 2>/dev/null | tr -d '\r' | grep -ao 'SKIPPED [a-z0-9_]*: .*' | sort || true
+}
+
+# Judges one test program and prints one line, and one for each skipped test, which do not count
+# for `total`. Returns 1 if it failed.
 check_program() { # name, output file, exit code, seconds, time limit
-    local name=$1 out=$2 code=$3 seconds=$4 limit=$5 ran want
+    local name=$1 out=$2 code=$3 seconds=$4 limit=$5 ran want skipped=0 lines
     # The last "test result" line is the program's own count.
     ran=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$out" | tail -n 1)
     want=${expected[$name]:-0}
@@ -26,7 +33,11 @@ check_program() { # name, output file, exit code, seconds, time limit
     elif [ "$ran" -lt "$want" ]; then
         echo "FAIL $name: $ran tests ran, at least $want expected"
     else
-        echo "PASS $name: $ran tests in $seconds s"
+        lines=$(skipped_tests "$out")
+        [ -z "$lines" ] || skipped=$(wc -l <<<"$lines")
+        ran=$((ran - skipped))
+        echo "PASS $name: $ran tests in $seconds s$([ "$skipped" -eq 0 ] || echo ", $skipped skipped")"
+        [ -z "$lines" ] || printf '    %s\n' "${lines//$'\n'/$'\n    '}"
         total=$((total + ran))
         return 0
     fi

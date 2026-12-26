@@ -13,17 +13,25 @@ pub mod display;
 pub mod encode;
 #[cfg(windows)]
 pub mod flash;
+#[cfg(windows)]
+pub mod mouse;
+#[cfg(windows)]
+pub mod pipeline;
 pub mod policy;
 #[cfg(windows)]
 pub mod selftest;
 pub mod stream;
 #[cfg(windows)]
 mod sys;
+#[cfg(all(test, windows))]
+mod testing;
 
 // The one time limit of all tests.
 #[cfg(test)]
 #[path = "../../net/tests/common/patience.rs"]
 mod patience;
 
+#[cfg(windows)]
+pub use pipeline::WindowsPlatform;
 #[cfg(windows)]
 pub use sys::{exit, init};

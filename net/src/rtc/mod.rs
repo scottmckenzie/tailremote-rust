@@ -37,6 +37,13 @@ pub struct SessionConfig {
     pub viewer_timeout: Duration,
 }
 
+/// Whether this system can make the certificate that every session needs. Ask once before the
+/// first viewer comes: without one, `start` panics.
+pub fn can_make_certificate() -> bool {
+    let crypto = str0m::crypto::from_feature_flags();
+    crypto.dtls_provider.generate_certificate().is_some()
+}
+
 /// Answers an offer and starts the session. The video starts once the viewer
 /// has connected.
 pub fn start(

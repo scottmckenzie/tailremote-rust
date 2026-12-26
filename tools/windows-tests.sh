@@ -67,8 +67,14 @@ for exe in "${programs[@]}"; do
         failed=1
         show "$out"
     }
-    # How often the flash window's first paint was lost, also when all tests pass.
-    grep -a 'flash starts' "$out" || true
+    # Real Windows can do every test, so one that is left out hides something.
+    if [ -n "$(skipped_tests "$out")" ]; then
+        echo "FAIL $name: no test may be skipped on real Windows"
+        failed=1
+    fi
+    # Figures of tests that pass: how often the flash window's first paint was lost, and how
+    # fast the way from the screen to the encoded frame is.
+    grep -aE 'flash starts|video chain' "$out" || true
 done
 check_all_found || failed=1
 echo "$total tests passed in all"

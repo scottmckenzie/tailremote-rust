@@ -1,5 +1,6 @@
 // Lists the displays and finds the graphics card each one hangs on.
 
+use crate::policy::Rect;
 use crate::sys::{failed, wide};
 use protocol::media::DisplayInfo;
 use windows::Win32::Devices::Display::{
@@ -21,6 +22,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITORINFO,
+    MONITORINFOEXW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
@@ -73,6 +75,38 @@ pub fn displays() -> Vec<Display> {
         }
     }
     found
+}
+
+/// The display with this id, as it is now.
+pub(crate) fn find(id: &str) -> Result<Display, String> {
+    displays()
+        .into_iter()
+        .find(|d| d.info.id == id)
+        .ok_or_else(|| format!("{id} is gone"))
+}
+
+/// Id and place of a display. A quick question, unlike `displays`. None when it is gone; after
+/// that the handle may in time stand for another display, which then has another id or place.
+pub(crate) fn place(monitor: HMONITOR) -> Option<(String, Rect)> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // The pointer must cover the whole struct, not only its first part.
+    let all = (&raw mut info).cast();
+    // SAFETY: `info` is a live local, and its size tells Windows that the name is wanted too.
+    if !unsafe { GetMonitorInfoW(monitor, all) }.as_bool() {
+        return None;
+    }
+    let name = wide(&info.szDevice);
+    let area = info.monitorInfo.rcMonitor;
+    Some((
+        name.rsplit('\\').next().unwrap_or(&name).to_string(),
+        Rect {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        },
+    ))
 }
 
 /// A device on this card, ready for capture, conversion and encoding on several threads. A card

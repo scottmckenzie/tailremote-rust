@@ -1,6 +1,4 @@
 #![forbid(unsafe_code)]
-// The Windows build uses the report and the server once Task 9 adds its platform.
-#![cfg_attr(windows, allow(dead_code))]
 
 mod report;
 mod watch;
@@ -171,9 +169,25 @@ fn flash() -> ExitCode {
 }
 
 #[cfg(windows)]
-fn stream(_: u16, _: CaptureChoice, _: Option<VideoCodec>) -> ExitCode {
-    eprintln!("Not built yet.");
-    ExitCode::FAILURE
+fn stream(port: u16, capture: CaptureChoice, codec: Option<VideoCodec>) -> ExitCode {
+    let platform = win::WindowsPlatform::new(capture, codec);
+    match (platform.no_h265(), codec) {
+        (None, _) => {}
+        (Some(reason), Some(_)) => {
+            eprintln!(
+                "This PC cannot encode H.265, so there would be no video: {reason}\n\
+                 Start tailremote without --codec h265 to use H.264."
+            );
+            win::exit(1);
+        }
+        (Some(reason), None) => {
+            println!("This PC cannot encode H.265, so viewers get H.264: {reason}");
+        }
+    }
+    let _ = serve_and_report(Arc::new(platform), port, capture, codec);
+    // It only returns when something went wrong. A stream may have left a thread behind that
+    // hangs in the graphics driver, which could block a normal exit.
+    win::exit(1)
 }
 
 #[cfg(not(windows))]
@@ -191,6 +205,13 @@ fn serve_and_report(
     codec: Option<VideoCodec>,
 ) -> ExitCode {
     let started = Instant::now();
+    if !net::can_make_certificate() {
+        eprintln!(
+            "This system cannot make the certificate that encrypts the video, so no viewer could \
+             connect."
+        );
+        return ExitCode::FAILURE;
+    }
     let (auth, token) = match Auth::new() {
         Ok(a) => a,
         Err(e) => {

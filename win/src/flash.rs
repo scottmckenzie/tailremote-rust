@@ -252,8 +252,10 @@ use windows::Win32::Graphics::Gdi::{GetPixel, HDC};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patience::PATIENCE;
+    use crate::testing::one_at_a_time;
     use std::io::Write as _;
-    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::sync::{MutexGuard, PoisonError};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::POINT;
@@ -268,18 +270,14 @@ mod tests {
         WindowFromPoint,
     };
 
-    use crate::patience::PATIENCE;
-
     const BLACK: u32 = 0x0000_0000;
     const WHITE_PIXEL: u32 = 0x00FF_FFFF;
-
-    /// One flash window at a time: they share a class name and the press counter.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     struct Flash {
         thread: Option<JoinHandle<Result<(), String>>>,
         window: HWND,
-        _lock: MutexGuard<'static, ()>,
+        /// Flash windows share a class name and the press counter.
+        _turn: MutexGuard<'static, ()>,
     }
 
     fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -292,8 +290,7 @@ mod tests {
 
     impl Flash {
         fn start() -> Flash {
-            let lock = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-            crate::init();
+            let turn = one_at_a_time();
             let thread = thread::spawn(run_flash);
             let mut window = HWND::default();
             wait_for("the window", || {
@@ -309,7 +306,7 @@ mod tests {
             Flash {
                 thread: Some(thread),
                 window,
-                _lock: lock,
+                _turn: turn,
             }
         }
 

@@ -12,11 +12,11 @@ use crate::capture::dxgi::Dxgi;
 use crate::capture::wgc::Wgc;
 use crate::capture::{Capture, Captured};
 use crate::convert::{Converter, create_texture, describe, staging_texture, texture_desc};
-use crate::display::{Display, create_device, displays, has_video_support};
+use crate::display::{Display, create_device, displays, find, has_video_support};
 use crate::encode::{Encoder, EncoderConfig, Trial, buffer_size};
 use crate::policy::{
-    BARS, Encoding, Output, Pattern, Works, bt709, check_outputs, closing_line, enough_bits,
-    filler, percentile, without_paths,
+    BARS, Encoding, Method, Output, Pattern, Works, bt709, check_outputs, closing_line,
+    enough_bits, filler, percentile, without_paths,
 };
 use crate::sys::failed;
 use protocol::media::{VideoCodec, has_parameter_sets};
@@ -94,7 +94,7 @@ pub fn run_selftest(report: &mut dyn Write) -> bool {
         for method in [Method::Wgc, Method::Dxgi] {
             let target = target.clone();
             let result = report.check(
-                &format!("capture {} on {id}", method.name()),
+                &format!("capture {} on {id}", method.as_str()),
                 CAPTURE_LIMIT,
                 move |log| check_capture(&target, method, log),
             );
@@ -377,13 +377,6 @@ fn list_displays(log: &Log<Found>) -> Result<Found, String> {
     Ok(Found(found.iter().map(Target::new).collect()))
 }
 
-fn find(id: &str) -> Result<Display, String> {
-    displays()
-        .into_iter()
-        .find(|d| d.info.id == id)
-        .ok_or_else(|| format!("{id} is gone"))
-}
-
 fn windows_version() -> String {
     let mut info = OSVERSIONINFOW {
         dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
@@ -450,34 +443,19 @@ fn close<T>(log: &Log<T>, what: &str, value: impl Sized) {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Method {
-    Wgc,
-    Dxgi,
-}
-
-impl Method {
-    fn name(self) -> &'static str {
-        match self {
-            Method::Wgc => "wgc",
-            Method::Dxgi => "dxgi",
-        }
-    }
-
-    fn open(self, id: &str, log: &Log<String>) -> Result<Opened, String> {
-        let display = find(id)?;
-        let device = create_device(&display.adapter)?;
-        Ok(match self {
-            Method::Wgc => {
-                let wgc = Wgc::open(&display, &device, false)?;
-                for refusal in wgc.refused() {
-                    log.line(format!("not available: {refusal}"));
-                }
-                Opened::Wgc(wgc)
+fn open(method: Method, id: &str, log: &Log<String>) -> Result<Opened, String> {
+    let display = find(id)?;
+    let device = create_device(&display.adapter)?;
+    Ok(match method {
+        Method::Wgc => {
+            let wgc = Wgc::open(&display, &device, false)?;
+            for refusal in wgc.refused() {
+                log.line(format!("not available: {refusal}"));
             }
-            Method::Dxgi => Opened::Dxgi(Dxgi::open(&display, &device)?),
-        })
-    }
+            Opened::Wgc(wgc)
+        }
+        Method::Dxgi => Opened::Dxgi(Dxgi::open(&display, &device)?),
+    })
 }
 
 enum Opened {
@@ -504,6 +482,12 @@ impl Opened {
                 ),
                 None => format!("first acquired frame {when}: none came"),
             });
+            // Compared with the number of frames below it tells who misses updates: Windows, or
+            // this program because it is slow.
+            log.line(format!(
+                "Windows counted {} updates of the screen {when}",
+                dxgi.updates()
+            ));
         }
         close(log, "capture", self);
     }
@@ -518,7 +502,7 @@ fn yes_no(yes: bool) -> &'static str {
 fn look_at_still_desktop(target: &Target, log: &Log<String>) {
     // Let the console finish drawing the line before this one.
     std::thread::sleep(STILL_TIME);
-    let looked = Method::Dxgi.open(&target.id, log).and_then(|mut capture| {
+    let looked = open(Method::Dxgi, &target.id, log).and_then(|mut capture| {
         let result = capture.next(STILL_TIME);
         capture.close(log, "without the test window");
         result.map(drop)
@@ -534,14 +518,14 @@ fn check_capture(target: &Target, method: Method, log: &Log<String>) -> Result<S
     }
     let window = Animation::start(target.id.clone())?;
     let mut started = Instant::now();
-    let mut capture = match (method, method.open(&target.id, log)) {
+    let mut capture = match (method, open(method, &target.id, log)) {
         // Windows allows a program one duplication per display, and the one from before may not
         // be released yet.
         (Method::Dxgi, Err(e)) => {
             log.line(format!("trying once more after: {e}"));
             std::thread::sleep(Duration::from_secs(1));
             started = Instant::now();
-            method.open(&target.id, log)?
+            open(method, &target.id, log)?
         }
         (_, opened) => opened?,
     };
@@ -571,7 +555,7 @@ fn check_capture(target: &Target, method: Method, log: &Log<String>) -> Result<S
                 capture.close(log, "with the test window");
                 // The display may be in the middle of a change.
                 std::thread::sleep(Duration::from_millis(300));
-                capture = method.open(&target.id, log)?;
+                capture = open(method, &target.id, log)?;
             }
         }
     }
@@ -603,13 +587,13 @@ fn check_capture(target: &Target, method: Method, log: &Log<String>) -> Result<S
 
 /// A small window that changes with every refresh of the display, so there is something to
 /// capture. Closes when dropped.
-struct Animation {
+pub(crate) struct Animation {
     stop: Arc<AtomicBool>,
     stopped: mpsc::Receiver<()>,
 }
 
 impl Animation {
-    fn start(id: String) -> Result<Self, String> {
+    pub(crate) fn start(id: String) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready, is_ready) = mpsc::channel();
         let (done, stopped) = mpsc::channel::<()>();

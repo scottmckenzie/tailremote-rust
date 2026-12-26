@@ -9,12 +9,11 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 pub enum Captured {
     Frame {
-        /// BGRA. Its content is only valid until the next call of `next` or until the capture is
+        /// BGRA. Its content is valid until `next` returns another frame or the capture is
         /// dropped, whichever comes first; after that Windows draws a newer picture into it.
         /// Commands that read it, such as `Converter::convert`, must be queued before then.
         texture: ID3D11Texture2D,
-        /// When Windows finished putting the picture together, or when it was taken in the one
-        /// case where Windows gives no time: duplication's first frame.
+        /// When Windows finished putting the picture together.
         captured_at: Instant,
     },
     /// Nothing new. Can come before the wait is over, for example when only the mouse moved.

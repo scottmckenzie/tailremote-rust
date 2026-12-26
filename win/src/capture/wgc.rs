@@ -179,6 +179,10 @@ impl Wgc {
     }
 
     fn deliver(&mut self, frame: Direct3D11CaptureFrame) -> Result<Captured, String> {
+        // Only now: the caller may still use the older one while there is no newer one.
+        if let Some(older) = self.current.take() {
+            let _ = older.Close();
+        }
         // Kept first, so that it is closed whatever happens below.
         let frame = self.current.insert(frame);
         let size = frame.ContentSize().map_err(|e| failed("ContentSize", &e))?;
@@ -200,17 +204,10 @@ impl Wgc {
             captured_at: clock::from_system_relative(time.Duration),
         })
     }
-
-    fn close_current(&mut self) {
-        if let Some(frame) = self.current.take() {
-            let _ = frame.Close();
-        }
-    }
 }
 
 impl Capture for Wgc {
     fn next(&mut self, wait: Duration) -> Result<Captured, String> {
-        self.close_current();
         let deadline = Instant::now() + wait;
         loop {
             // Cleared before looking: a frame that arrives after the look raises it again.
