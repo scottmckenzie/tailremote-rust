@@ -12,7 +12,7 @@ use crate::capture::dxgi::Dxgi;
 use crate::capture::wgc::Wgc;
 use crate::capture::{Capture, Captured};
 use crate::convert::{Converter, create_texture, describe, staging_texture, texture_desc};
-use crate::display::{Display, create_device, displays};
+use crate::display::{Display, create_device, displays, has_video_support};
 use crate::encode::{Encoder, EncoderConfig, Trial, buffer_size};
 use crate::policy::{
     BARS, Encoding, Output, Pattern, Works, bt709, check_outputs, closing_line, enough_bits,
@@ -370,6 +370,13 @@ fn list_displays(log: &Log<Found>) -> Result<Found, String> {
     let found = displays();
     for d in &found {
         log.line(describe_display(d));
+        // A device that cannot be made at all is for the checks to report.
+        if create_device(&d.adapter).is_ok_and(|device| !has_video_support(&device)) {
+            log.line(format!(
+                "{}: this card has no video support, so there is no hardware encoding on it",
+                d.info.id
+            ));
+        }
     }
     if found.is_empty() {
         return Err("Windows reports none".into());

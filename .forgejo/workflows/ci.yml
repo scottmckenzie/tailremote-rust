@@ -238,7 +238,7 @@ jobs:
   wine:
     runs-on: ubuntu-latest
     # Run 2, cold, on the ARM64 runner: 46 min in all (it shared the runner), of which 14 min
-    # building the tests; the 174 tests run in about 25 s.
+    # building the tests; the tests themselves run in about 25 s.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

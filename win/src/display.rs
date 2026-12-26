@@ -15,9 +15,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
-    DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory4, IDXGIFactory6, IDXGIOutput1,
-    IDXGIOutput6,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_UNSUPPORTED,
+    DXGI_GPU_PREFERENCE_MINIMUM_POWER, DXGI_OUTPUT_DESC, IDXGIAdapter1, IDXGIFactory1,
+    IDXGIFactory4, IDXGIFactory6, IDXGIOutput1, IDXGIOutput6,
 };
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITORINFO,
@@ -75,28 +75,54 @@ pub fn displays() -> Vec<Display> {
     found
 }
 
-/// A device on this card, ready for capture, conversion and encoding on several threads.
+/// A device on this card, ready for capture, conversion and encoding on several threads. A card
+/// without video support, as the software renderer of a machine without a graphics driver is,
+/// still gives a device: see `has_video_support`.
 pub fn create_device(adapter: &IDXGIAdapter1) -> Result<ID3D11Device, String> {
-    let mut device = None;
-    // SAFETY: the driver type must be UNKNOWN when an adapter is given, so no software module is
-    // needed; `device` is a live local that receives an owned reference.
-    unsafe {
-        D3D11CreateDevice(
-            adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )
-    }
+    let device = video_if_possible(|video| {
+        let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        if video {
+            flags |= D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        }
+        let mut device = None;
+        // SAFETY: the driver type must be UNKNOWN when an adapter is given, so no software module
+        // is needed; `device` is a live local that receives an owned reference.
+        unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+        }?;
+        Ok(device)
+    })
     .map_err(|e| failed("D3D11CreateDevice", &e))?;
     let device = device.ok_or("D3D11CreateDevice gave no device")?;
     multithread(&device)?;
     Ok(device)
+}
+
+/// Asks with video support first, and only when the card says it has none, without.
+fn video_if_possible<T>(
+    mut create: impl FnMut(bool) -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    match create(true) {
+        Err(e) if e.code() == DXGI_ERROR_UNSUPPORTED => create(false),
+        answer => answer,
+    }
+}
+
+/// Whether the hardware encoder can use this device.
+pub fn has_video_support(device: &ID3D11Device) -> bool {
+    // SAFETY: a plain call on a live interface.
+    let flags = unsafe { device.GetCreationFlags() };
+    flags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 != 0
 }
 
 /// Turns on Direct3D's own locking. Capture and the encoder use the device from their own
@@ -284,4 +310,39 @@ fn owners() -> Vec<(String, LUID)> {
             (status == 0).then(|| (wide(&name.viewGdiDeviceName), source.adapterId))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+
+    /// What `create` was asked, and what came of it, when it gives `first` to the first call.
+    fn asked(first: windows::core::Result<()>) -> (Vec<bool>, windows::core::Result<()>) {
+        let mut asked = Vec::new();
+        let answer = video_if_possible(|video| {
+            asked.push(video);
+            if asked.len() == 1 {
+                first.clone()
+            } else {
+                Ok(())
+            }
+        });
+        (asked, answer)
+    }
+
+    #[test]
+    fn asks_without_video_support_only_when_there_is_none() {
+        assert_eq!(asked(Ok(())).0, [true]);
+        let (calls, answer) = asked(Err(DXGI_ERROR_UNSUPPORTED.into()));
+        assert_eq!(calls, [true, false]);
+        assert!(answer.is_ok());
+    }
+
+    #[test]
+    fn other_errors_are_not_asked_again() {
+        let (calls, answer) = asked(Err(E_OUTOFMEMORY.into()));
+        assert_eq!(calls, [true]);
+        assert_eq!(answer.map_err(|e| e.code()), Err(E_OUTOFMEMORY));
+    }
 }

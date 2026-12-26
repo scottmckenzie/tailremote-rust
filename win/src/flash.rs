@@ -29,6 +29,9 @@ const CLASS: PCWSTR = w!("tailremote-flash");
 /// How many presses have changed the colour. The tests count with it.
 #[cfg(test)]
 static PRESSES: AtomicU32 = AtomicU32::new(0);
+/// How often the window was painted, for a test that cannot find the colour to say.
+#[cfg(test)]
+static PAINTS: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     // The window belongs to the thread that runs `run_flash`, and so does this.
@@ -51,7 +54,10 @@ pub fn run_flash() -> Result<(), String> {
     }
     WHITE.set(false);
     #[cfg(test)]
-    PRESSES.store(0, Ordering::SeqCst);
+    {
+        PRESSES.store(0, Ordering::SeqCst);
+        PAINTS.store(0, Ordering::SeqCst);
+    }
     let result = serve(instance.into());
     // SAFETY: this thread made the class, and its window is gone.
     let _ = unsafe { UnregisterClassW(CLASS, Some(instance.into())) };
@@ -134,6 +140,8 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_PAINT => {
+            #[cfg(test)]
+            PAINTS.fetch_add(1, Ordering::SeqCst);
             let mut paint = PAINTSTRUCT::default();
             let mut area = RECT::default();
             // SAFETY: the window is ours; `paint` and `area` are live locals, and the device
@@ -188,13 +196,15 @@ mod tests {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
-        GetDC, GetMonitorInfoW, GetPixel, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
-        ReleaseDC,
+        BITSPIXEL, GetClipBox, GetDC, GetDeviceCaps, GetMonitorInfoW, GetPixel,
+        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ReleaseDC,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsWindow,
-        IsWindowVisible, PostMessageW, SendMessageW, WS_EX_TOPMOST,
+        FindWindowW, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW,
+        GetWindowRect, IsWindow, IsWindowVisible, PostMessageW, SendMessageW, WS_EX_TOPMOST,
+        WindowFromPoint,
     };
 
     use super::patience::PATIENCE;
@@ -265,11 +275,6 @@ mod tests {
             }
         }
 
-        fn centre_pixel(&self) -> u32 {
-            let (x, y) = self.centre();
-            self.pixel(x, y)
-        }
-
         fn press(&self) {
             let (x, y) = self.centre();
             let at = LPARAM((y as isize) << 16 | (x as isize & 0xFFFF));
@@ -279,15 +284,71 @@ mod tests {
         }
 
         fn wait_for_pixel(&self, x: i32, y: i32, colour: u32) {
-            wait_for(&format!("the colour {colour:06x} at {x},{y}"), || {
-                self.pixel(x, y) == colour
-            });
+            let start = Instant::now();
+            loop {
+                let read = self.pixel(x, y);
+                if read == colour {
+                    return;
+                }
+                assert!(
+                    start.elapsed() < PATIENCE,
+                    "gave up waiting for the colour {colour:06x} at {x},{y}; {}",
+                    self.state(x, y, read)
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
         }
 
         fn wait_for_centre(&self, colour: u32) {
-            wait_for(&format!("the colour {colour:06x}"), || {
-                self.centre_pixel() == colour
-            });
+            let (x, y) = self.centre();
+            self.wait_for_pixel(x, y, colour);
+        }
+
+        /// Everything that could tell why a colour is not the one expected. `ffffffff` is
+        /// CLR_INVALID: GetPixel could not read, for one because (x, y) is outside the clip box.
+        fn state(&self, x: i32, y: i32, read: u32) -> String {
+            let window = self.window;
+            let (mut frame, mut client, mut clip) = Default::default();
+            let mut cloaked = 0u32;
+            let mut class = [0u16; 64];
+            // SAFETY: every pointer is to a live local of the size that is passed, each device
+            // context is released after its use, and the rest are plain calls.
+            unsafe {
+                let _ = GetWindowRect(window, &mut frame);
+                let _ = GetClientRect(window, &mut client);
+                let context = GetDC(Some(window));
+                let region = GetClipBox(context, &mut clip).0;
+                let corner = GetPixel(context, 0, 0).0;
+                ReleaseDC(Some(window), context);
+                let screen = GetDC(None);
+                let shown = GetPixel(screen, frame.left + x, frame.top + y).0;
+                let depth = GetDeviceCaps(Some(screen), BITSPIXEL);
+                ReleaseDC(None, screen);
+                let cloak = DwmGetWindowAttribute(
+                    window,
+                    DWMWA_CLOAKED,
+                    (&raw mut cloaked).cast(),
+                    size_of::<u32>() as u32,
+                );
+                let top = WindowFromPoint(POINT {
+                    x: frame.left + x,
+                    y: frame.top + y,
+                });
+                let length = GetClassNameW(top, &mut class).max(0) as usize;
+                format!(
+                    "last read from the window {read:08x} (at 0,0: {corner:08x}), from the screen \
+                     {shown:08x} at {depth} bits; window {frame:?}, client {client:?}, clip box \
+                     {clip:?} (region type {region}); in front: {}, visible: {}, cloaked: \
+                     {cloaked} ({}), window at that point: {} '{}'; painted {} times, {} presses",
+                    GetForegroundWindow() == window,
+                    IsWindowVisible(window).as_bool(),
+                    cloak.map_or_else(|e| format!("error {:08x}", e.code().0), |()| "ok".into()),
+                    if top == window { "ours" } else { "another" },
+                    String::from_utf16_lossy(&class[..length]),
+                    PAINTS.load(Ordering::SeqCst),
+                    PRESSES.load(Ordering::SeqCst),
+                )
+            }
         }
 
         /// Esc, then the end of `run_flash`.

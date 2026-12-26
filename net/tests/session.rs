@@ -779,7 +779,8 @@ fn a_closed_viewer_port_does_not_end_it() {
         sink.frame(frame(VideoCodec::H264, data.clone(), Instant::now()));
         assert!(wait_for(|| sink.backlog() == 0), "the session stalled");
     }
-    // Lets the refusals reach the session's socket and be read.
+    // Lets the refusals reach the session's socket and be read. One that comes later only makes
+    // the test weaker: it never fails for it.
     std::thread::sleep(100 * MS);
     viewer.socket = UdpSocket::bind(address).unwrap();
     let seen = viewer.frames.len();
@@ -797,7 +798,8 @@ fn a_closed_viewer_port_does_not_end_it() {
 
 /// The viewer reads nothing while the session sends a lot. Whether the send buffer really fills
 /// depends on the system: loopback on Windows may never say "full". Either way the session must
-/// keep sending and stay up. What the viewer loses to its own full buffer is its business.
+/// keep sending and stay up. What the viewer loses to its own full buffer is its business, but
+/// the test relies on that buffer holding the first frame, which it then gets.
 #[test]
 fn a_flood_to_a_silent_viewer_does_not_stall_it() {
     let manual = Arc::new(Manual::default());

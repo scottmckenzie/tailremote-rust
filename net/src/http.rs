@@ -1012,16 +1012,24 @@ mod tests {
 
     #[test]
     fn client_that_stops_reading_loses_its_slot() {
-        // Far larger than the socket buffers on both sides, so the write must block.
-        const BODY: usize = 48 * 1024 * 1024;
-        let h: Arc<dyn Fn(&Request) -> Response + Send + Sync> =
-            Arc::new(|_| Response::json(200, "0".repeat(BODY)));
+        // One large reply is not enough to block a write everywhere: Windows takes a single send
+        // whole, however large, while little is queued (Microsoft KB 214397 and KB 227672). So
+        // the client asks many times and reads nothing. The replies then pile up until a write
+        // blocks, on every system.
+        const BODY: usize = 1024 * 1024;
+        const REQUESTS: usize = 64;
+        let h: Arc<dyn Fn(&Request) -> Response + Send + Sync> = Arc::new(|r| {
+            let size = if r.path == "/big" { BODY } else { 2 };
+            Response::json(200, "0".repeat(size))
+        });
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let a = l.local_addr().unwrap();
-        std::thread::spawn(move || serve_limited(l, Duration::from_millis(300), h, 1));
+        std::thread::spawn(move || serve_limited(l, Duration::from_secs(1), h, 1));
 
         let mut stalled = client(a);
-        stalled.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        stalled
+            .write_all("GET /big HTTP/1.1\r\n\r\n".repeat(REQUESTS).as_bytes())
+            .unwrap();
         // The only slot is busy writing to a client that never reads.
         std::thread::sleep(Duration::from_millis(100));
         let mut refused = client(a);
@@ -1031,8 +1039,8 @@ mod tests {
         let deadline = Instant::now() + PATIENCE;
         loop {
             let mut c = client(a);
-            c.write_all(b"GET /tiny HTTP/1.1\r\nConnection: close\r\n\r\n")
-                .unwrap();
+            // A refused connection may already be closed when we write.
+            let _ = c.write_all(b"GET /tiny HTTP/1.1\r\nConnection: close\r\n\r\n");
             let mut b = [0u8; 1];
             if matches!(c.read(&mut b), Ok(1)) {
                 break;
@@ -1040,15 +1048,18 @@ mod tests {
             assert!(Instant::now() < deadline, "slot never freed");
             std::thread::sleep(Duration::from_millis(50));
         }
-        // The stalled client was cut off mid-body, not left to finish.
+        // The stalled client was cut off, not served to the end.
         let mut got = 0usize;
-        let mut buf = vec![0u8; 1 << 20];
+        let mut buf = vec![0u8; BODY];
         while let Ok(n) = stalled.read(&mut buf) {
             if n == 0 {
                 break;
             }
             got += n;
         }
-        assert!(got < BODY, "whole body was delivered");
+        assert!(
+            got < REQUESTS * BODY,
+            "every reply was delivered: {got} bytes"
+        );
     }
 }

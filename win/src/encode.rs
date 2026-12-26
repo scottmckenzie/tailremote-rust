@@ -11,7 +11,7 @@
 // All of them are in the multithreaded COM apartment, see sys.rs.
 
 use crate::convert::{create_texture, describe, even, staging_texture, texture_desc};
-use crate::display::multithread;
+use crate::display::{has_video_support, multithread};
 use crate::policy::{SampleClock, parameter_sets};
 use crate::sys::{failed, finish_within, join_mta, wide};
 use protocol::media::{EncodedFrame, VideoCodec, has_parameter_sets};
@@ -113,6 +113,11 @@ impl Encoder {
         }
         if config.software && config.codec != VideoCodec::H264 {
             return Err("the software encoder only does H264".into());
+        }
+        if !config.software && !has_video_support(&config.device) {
+            return Err(
+                "this graphics card has no video support, so it cannot encode in hardware".into(),
+            );
         }
         join_mta()?;
         start_media_foundation()?;
