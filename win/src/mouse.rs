@@ -51,6 +51,11 @@ unsafe extern "system" fn console_ends(_event: u32) -> BOOL {
     false.into()
 }
 
+/// Counts as a movement for Windows, but the pointer stays where it is.
+pub(crate) fn nudge() {
+    send(&[event(MOUSEEVENTF_MOVE, 0, 0, 0)]);
+}
+
 /// The mouse of one viewer, who sees one display. Dropping it lifts what it holds down.
 pub struct Mouse {
     id: String,
@@ -236,9 +241,10 @@ mod tests {
     use std::process::{Command, Stdio};
     use windows::Win32::Foundation::POINT;
     use windows::Win32::System::Console::{CTRL_C_EVENT, GenerateConsoleCtrlEvent};
+    use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::System::Threading::CREATE_NO_WINDOW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VIRTUAL_KEY, VK_XBUTTON1, VK_XBUTTON2,
+        GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VIRTUAL_KEY, VK_XBUTTON1, VK_XBUTTON2,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -412,6 +418,38 @@ mod tests {
         // STATUS_CONTROL_C_EXIT, so it was not an end of its own making.
         assert_eq!(code.map(|c| c as u32), Some(0xC000_013A), "{rest:?}");
         wait_until(false, || is_down(VK_XBUTTON1), "X1 after the end");
+    }
+
+    #[test]
+    fn a_nudge_is_input_but_moves_nothing() {
+        let _turn = one_at_a_time();
+        let display = displays().into_iter().next().expect("a display");
+        let (_, area) = place(display.monitor).expect("just listed");
+        let mut mouse = Mouse::new(&display.info.id).unwrap();
+        mouse.handle(&InputMessage::MouseMove {
+            x: 0,
+            y: 65535,
+            seq: 1,
+        });
+        let before = (area.left, area.bottom - 1);
+        wait_until(before, pointer, "place of the pointer");
+        // The clock of this has steps of up to 16 ms.
+        std::thread::sleep(Duration::from_millis(50));
+        // SAFETY: a plain call.
+        let now = unsafe { GetTickCount() };
+        std::thread::sleep(Duration::from_millis(50));
+        nudge();
+        let seen = || {
+            let mut last = LASTINPUTINFO {
+                cbSize: size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
+            // SAFETY: the pointer is to a live local with its size filled in.
+            assert!(unsafe { GetLastInputInfo(&mut last) }.as_bool());
+            last.dwTime.wrapping_sub(now) < u32::MAX / 2
+        };
+        wait_until(true, seen, "Windows saw input");
+        assert_eq!(pointer(), before);
     }
 
     #[test]

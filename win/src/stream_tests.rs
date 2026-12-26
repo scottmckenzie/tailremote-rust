@@ -11,6 +11,9 @@ use std::sync::{Condvar, Mutex};
 const SETS_AND_KEY: [u8; 18] = [
     0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1, 1, 1,
 ];
+const SETS_AND_KEY_H265: [u8; 20] = [
+    0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 1, 0x26, 1,
+];
 const KEY_ALONE: [u8; 5] = [0, 0, 1, 0x65, 1];
 const NO_KEY: [u8; 5] = [0, 0, 1, 0x41, 1];
 
@@ -36,9 +39,22 @@ struct Pc {
     wont_open: Vec<Method>,
     /// These open but give no picture.
     blank: Vec<Method>,
+    /// These open, but asking for a picture is an error.
+    fails: Vec<Method>,
+    /// So many times WGC wants to be opened again.
+    recreates: u32,
+    /// Displays and graphics cards.
+    parts: &'static str,
+    refresh_rate: u32,
+    /// How old a picture is when it arrives.
+    age: Duration,
     /// Time between two pictures. None: the screen shows its first picture for ever.
     moving: Option<Duration>,
     encoder: fn(VideoCodec, bool) -> Encoder,
+    /// How long it takes to open an encoder.
+    open_time: Duration,
+    /// How long it takes to close one that never gave a picture.
+    close_time: Duration,
     encode_time: Duration,
     /// The display is not there. A capture that is open just gives no more pictures.
     unplugged: bool,
@@ -49,10 +65,13 @@ struct Pc {
     panics: bool,
 
     // What the stream did.
+    closed: u32,
     opened: Vec<Method>,
     encoders: Vec<Setup>,
     /// How many pictures were in the encoder after each `submit`.
     inside: Vec<u32>,
+    /// How long each new picture waited before it went to the encoder.
+    waits: Vec<Duration>,
     /// The last calls of `set_bitrate` and `set_cursor`.
     bitrate: u32,
     cursor: bool,
@@ -65,6 +84,8 @@ struct FakeScreen {
     method: Method,
     given: u32,
     next: Instant,
+    /// When the newest picture came, until it goes to the encoder.
+    came: Option<Instant>,
     lost: bool,
 }
 
@@ -82,6 +103,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Machine for FakeMachine {
     type Screen = FakeScreen;
+
+    fn hardware(&mut self) -> Hardware {
+        Hardware {
+            card: "one card".into(),
+            all: lock(&self.0).parts.into(),
+        }
+    }
+
     fn open(&mut self, method: Method, show_cursor: bool) -> Result<FakeScreen, OpenError> {
         let mut pc = lock(&self.0);
         pc.opened.push(method);
@@ -104,6 +133,7 @@ impl Machine for FakeMachine {
             method,
             given: 0,
             next: Instant::now(),
+            came: None,
             lost: false,
         })
     }
@@ -117,22 +147,29 @@ impl Screen for FakeScreen {
     }
 
     fn refresh_rate(&self) -> u32 {
-        200
+        lock(&self.pc).refresh_rate
     }
 
     fn next(&mut self, wait: Duration) -> Result<Seen, String> {
         while lock(&self.pc).hangs {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let (moving, blank) = {
-            let pc = lock(&self.pc);
+        let (moving, blank, age) = {
+            let mut pc = lock(&self.pc);
             assert!(!pc.panics, "this is part of the test");
             if pc.lost {
                 self.lost = true;
                 return Ok(Seen::Recreate);
             }
+            if pc.fails.contains(&self.method) {
+                return Err("the capture broke".into());
+            }
+            if pc.recreates > 0 && self.method == Wgc {
+                pc.recreates -= 1;
+                return Ok(Seen::Recreate);
+            }
             let blank = pc.unplugged || pc.blank.contains(&self.method);
-            (pc.moving, blank)
+            (pc.moving, blank, pc.age)
         };
         let still = self.given > 0 && moving.is_none();
         let left = self.next.saturating_duration_since(Instant::now());
@@ -143,8 +180,10 @@ impl Screen for FakeScreen {
         std::thread::sleep(left);
         self.given += 1;
         let now = Instant::now();
-        self.next = now + moving.unwrap_or_default();
-        Ok(Seen::Picture(now))
+        // By the clock, as a display does it, but nothing is made up for after a pause.
+        self.next = (self.next + moving.unwrap_or_default()).max(now);
+        self.came = Some(now);
+        Ok(Seen::Picture(now - age))
     }
 
     fn set_cursor(&mut self, show: bool) {
@@ -164,12 +203,14 @@ impl Screen for FakeScreen {
         setup: Setup,
         on_frame: Box<dyn Fn(EncodedFrame) + Send>,
     ) -> Result<FakeCoder, String> {
-        let (kind, encode_time) = {
+        let (kind, open_time, encode_time) = {
             let mut pc = lock(&self.pc);
             pc.encoders.push(setup);
             pc.bitrate = setup.bitrate;
-            ((pc.encoder)(setup.codec, setup.software), pc.encode_time)
+            let kind = (pc.encoder)(setup.codec, setup.software);
+            (kind, pc.open_time, pc.encode_time)
         };
+        std::thread::sleep(open_time);
         if kind == Encoder::WontOpen {
             return Err("there is no such encoder".into());
         }
@@ -191,6 +232,7 @@ impl Screen for FakeScreen {
                 };
                 let data: &[u8] = match (key, kind) {
                     (true, Encoder::KeyWithoutSets) => &KEY_ALONE,
+                    (true, _) if setup.codec == H265 => &SETS_AND_KEY_H265,
                     (true, _) => &SETS_AND_KEY,
                     (false, _) => &NO_KEY,
                 };
@@ -229,11 +271,28 @@ impl Screen for FakeScreen {
             return Err("the device was removed".into());
         }
         let before = coder.inside.fetch_add(1, Ordering::SeqCst);
-        lock(&self.pc).inside.push(before + 1);
+        {
+            let mut pc = lock(&self.pc);
+            pc.inside.push(before + 1);
+            pc.waits.extend(self.came.take().map(|came| came.elapsed()));
+        }
         coder
             .pictures
             .send((captured_at, key))
             .map_err(|_| "the encoder is gone".into())
+    }
+}
+
+impl Drop for FakeCoder {
+    fn drop(&mut self) {
+        let time = {
+            let mut pc = lock(&self.pc);
+            pc.closed += 1;
+            pc.close_time
+        };
+        if self.kind == Encoder::Silent {
+            std::thread::sleep(time);
+        }
     }
 }
 
@@ -282,7 +341,7 @@ impl FrameSink for Viewer {
         let sets = protocol::media::has_parameter_sets(f.codec, &f.data);
         let mut got = lock(&self.got);
         // Not an assertion: a panic here would end the made-up encoder's thread and no test.
-        if f.key && f.codec == H264 && !sets {
+        if f.key && !sets {
             got.failed
                 .push("got a keyframe without parameter sets".into());
         }
@@ -350,6 +409,8 @@ struct Test {
     capture: CaptureChoice,
     codec: VideoCodec,
     fallback: Option<VideoCodec>,
+    fps: u32,
+    known: Arc<Mutex<Known>>,
 }
 
 impl Test {
@@ -359,16 +420,25 @@ impl Test {
             pc: Arc::new(Mutex::new(Pc {
                 wont_open: Vec::new(),
                 blank: Vec::new(),
+                fails: Vec::new(),
+                recreates: 0,
+                parts: "one display",
+                refresh_rate: 200,
+                age: Duration::ZERO,
                 moving: Some(Duration::from_millis(10)),
                 encoder: |_, _| Encoder::Works,
+                open_time: Duration::ZERO,
+                close_time: Duration::ZERO,
                 encode_time: Duration::ZERO,
                 unplugged: false,
                 lost: false,
                 hangs: false,
                 panics: false,
+                closed: 0,
                 opened: Vec::new(),
                 encoders: Vec::new(),
                 inside: Vec::new(),
+                waits: Vec::new(),
                 bitrate: 0,
                 cursor: false,
             })),
@@ -376,6 +446,8 @@ impl Test {
             capture: CaptureChoice::Auto,
             codec: H264,
             fallback: None,
+            fps: 100,
+            known: Arc::default(),
         }
     }
 
@@ -388,7 +460,7 @@ impl Test {
             display_id: "DISPLAY1".into(),
             codec: self.codec,
             fallback: self.fallback,
-            fps: 100,
+            fps: self.fps,
             start_bitrate: 5_000_000,
             show_cursor: true,
         };
@@ -401,6 +473,7 @@ impl Test {
         start(
             settings,
             self.capture,
+            self.known.clone(),
             self.viewer.clone(),
             hold,
             move || FakeMachine(pc),
@@ -486,35 +559,230 @@ fn a_still_screen_is_sent_again_and_gives_a_keyframe_when_asked() {
 
 #[test]
 fn auto_moves_to_duplication() {
-    // Once because the first method does not open, once because it shows nothing.
-    for shows_nothing in [false, true] {
+    type Break = fn(&mut Pc);
+    let ways: [(&str, Break, &[Method]); 4] = [
+        ("does not open", |pc| pc.wont_open = vec![Wgc], &[Wgc, Dxgi]),
+        ("shows nothing", |pc| pc.blank = vec![Wgc], &[Wgc, Dxgi]),
+        ("opens and fails", |pc| pc.fails = vec![Wgc], &[Wgc, Dxgi]),
+        // The first time can be a display that has just changed.
+        (
+            "wants to start again",
+            |pc| pc.recreates = u32::MAX,
+            &[Wgc, Wgc, Dxgi],
+        ),
+    ];
+    for (what, break_it, opened) in ways {
         let t = Test::new();
-        if shows_nothing {
-            t.pc().blank = vec![Wgc];
-        } else {
-            t.pc().wont_open = vec![Wgc];
-        }
+        break_it(&mut t.pc());
         let stream = t.start();
         t.viewer.wait_for_frames(3);
-        assert_eq!(t.pc().opened, [Wgc, Dxgi]);
+        assert_eq!(t.pc().opened, opened, "{what}");
         let s = stream.stats();
         assert_eq!(s.capture, "dxgi");
         assert!(!s.error.is_empty(), "the reason is not lost");
+        // The next viewer does not have to wait for it again.
+        drop(stream);
+        t.pc().opened.clear();
+        let stream = t.start();
+        t.viewer.wait_for_frames(3);
+        assert_eq!(t.pc().opened, [Dxgi], "{what}");
+        let known = stream.stats().error;
+        assert!(known.contains(&s.error), "{what}: {known}");
+        // With another display everything can be different.
+        drop(stream);
+        t.pc().opened.clear();
+        t.pc().parts = "another display";
+        let _stream = t.start();
+        t.viewer.wait_for_frames(3);
+        assert_eq!(t.pc().opened, opened, "{what}");
     }
 }
 
 #[test]
+fn a_display_that_changes_now_and_then_is_no_reason_for_another_method() {
+    let t = Test::new();
+    t.pc().recreates = 1;
+    let _stream = t.start();
+    t.viewer.wait_for_frames(3);
+    for screens in [4, 6, 8] {
+        // The screen that is open, and the next one before its first picture.
+        t.pc().recreates = 2;
+        wait_until("two new screens", || t.pc().opened.len() >= screens);
+        t.viewer.wait_for_frames(3);
+    }
+    assert_eq!(t.pc().opened, [Wgc; 8]);
+}
+
+#[test]
 fn a_fixed_capture_method_stays_and_its_failure_is_told() {
+    for shows_nothing in [false, true] {
+        let mut t = Test::new();
+        t.capture = CaptureChoice::Dxgi;
+        if shows_nothing {
+            t.pc().blank = vec![Dxgi];
+        } else {
+            t.pc().wont_open = vec![Dxgi];
+        }
+        let stream = t.start();
+        let reason = t.viewer.wait_for_failure();
+        let opened = t.pc().opened.clone();
+        assert!(opened.iter().all(|method| *method == Dxgi));
+        // The viewer waits four seconds for its first picture. There is no time to find out
+        // twice that nothing comes.
+        if shows_nothing {
+            assert_eq!(reason, "dxgi gave no picture of the screen");
+            assert_eq!(opened.len(), 1);
+        } else {
+            assert_eq!(reason, "this way of capturing is broken");
+            assert!((2..15).contains(&opened.len()), "{}", opened.len());
+        }
+        drop(stream);
+        assert_eq!(lock(&t.viewer.got).failed.len(), 1);
+        assert_eq!(t.viewer.holds.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn a_picture_goes_to_the_encoder_when_it_comes() {
+    // What GitHub's machines have: 64 Hz, and pictures that are old when they come.
     let mut t = Test::new();
-    t.capture = CaptureChoice::Dxgi;
-    t.pc().wont_open = vec![Dxgi];
+    t.fps = 60;
+    {
+        let mut pc = t.pc();
+        (pc.refresh_rate, pc.age) = (64, Duration::from_millis(8));
+        pc.moving = Some(Duration::from_micros(15_625));
+    }
     let stream = t.start();
-    let reason = t.viewer.wait_for_failure();
-    assert_eq!(reason, "this way of capturing is broken");
-    assert_eq!(t.pc().opened, [Dxgi; 15]);
+    t.viewer.wait_for_frames(120);
     drop(stream);
-    assert_eq!(lock(&t.viewer.got).failed.len(), 1);
-    assert_eq!(t.viewer.holds.load(Ordering::SeqCst), 0);
+    let mut waits = t.pc().waits.clone();
+    waits.sort();
+    let half = waits[waits.len() / 2];
+    assert!(half < Duration::from_millis(2), "{half:?}");
+}
+
+#[test]
+fn a_fast_display_does_not_give_more_than_the_viewer_wants() {
+    let t = Test::new();
+    t.pc().moving = Some(Duration::from_millis(5));
+    let _stream = t.start();
+    t.viewer.wait_for_frames(200);
+    let got = lock(&t.viewer.got);
+    let took = got.frames[190].2 - got.frames[10].2;
+    assert!(took > Duration::from_millis(1700), "{took:?}");
+}
+
+/// A client as it is in the browser: it connects anew when no picture comes, and waits longer
+/// each time. Returns on which connection there was one.
+fn connections_until_a_picture(t: &Test) -> usize {
+    for (i, seconds) in [4, 6, 8].into_iter().enumerate() {
+        let stream = t.start();
+        let got = lock(&t.viewer.got);
+        let time = Duration::from_secs(seconds);
+        let (got, _) = t
+            .viewer
+            .changed
+            .wait_timeout_while(got, time, |got| got.frames.is_empty())
+            .unwrap();
+        let picture = !got.frames.is_empty();
+        drop(got);
+        drop(stream);
+        if picture {
+            return i + 1;
+        }
+    }
+    panic!("the client gives up after {:?}", t.encoders());
+}
+
+#[test]
+fn a_silent_encoder_costs_a_client_one_connection_at_most() {
+    let runs = [(H265, true), (H265, false), (H264, true), (H264, false)];
+    let runs = runs.map(|(codec, moving)| {
+        std::thread::spawn(move || {
+            let mut t = Test::new();
+            t.codec = codec;
+            t.fallback = (codec == H265).then_some(H264);
+            t.pc().open_time = Duration::from_millis(300);
+            if !moving {
+                t.pc().moving = None;
+            }
+            t.pc().encoder = |_, software| match software {
+                true => Encoder::Works,
+                false => Encoder::Silent,
+            };
+            let needed = connections_until_a_picture(&t);
+            assert!(needed <= 2, "{codec:?}, moving {moving}: {needed}");
+            // From now on there is nothing to find out.
+            t.pc().encoders.clear();
+            let stream = t.start();
+            t.viewer.wait_for_frames(3);
+            assert_eq!(t.encoders(), [(H264, true)]);
+            assert!(!stream.stats().error.is_empty(), "why it is in software");
+        })
+    });
+    for run in runs {
+        run.join().unwrap();
+    }
+}
+
+#[test]
+fn a_viewer_that_leaves_shows_that_an_encoder_is_silent() {
+    for waits in [false, true] {
+        let t = Test::new();
+        t.pc().encoder = |_, software| match software {
+            true => Encoder::Works,
+            false => Encoder::Silent,
+        };
+        let stream = t.start();
+        wait_until("a picture in the encoder", || !t.pc().inside.is_empty());
+        if waits {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        drop(stream);
+        t.pc().encoders.clear();
+        let _stream = t.start();
+        wait_until("an encoder", || !t.encoders().is_empty());
+        assert_eq!(t.encoders()[0], (H264, waits), "waited: {waits}");
+    }
+}
+
+#[test]
+fn a_silent_encoder_is_known_before_it_is_closed() {
+    // Closing one can take so long that the viewer is gone by then.
+    let t = Test::new();
+    t.pc().encoder = |_, software| match software {
+        true => Encoder::Works,
+        false => Encoder::Silent,
+    };
+    t.pc().close_time = Duration::from_secs(4);
+    let stream = t.start();
+    wait_until("the end of the encoder", || t.pc().closed == 1);
+    drop(stream);
+    t.pc().encoders.clear();
+    let _stream = t.start();
+    t.viewer.wait_for_frames(1);
+    assert_eq!(t.encoders(), [(H264, true)]);
+}
+
+#[test]
+fn an_encoder_that_has_worked_gets_another_chance() {
+    let t = Test::new();
+    let stream = t.start();
+    t.viewer.wait_for_frames(3);
+    drop(stream);
+    // Something else uses it for a while.
+    t.pc().encoder = |_, software| match software {
+        true => Encoder::Works,
+        false => Encoder::WontOpen,
+    };
+    let stream = t.start();
+    t.viewer.wait_for_frames(3);
+    assert!(!stream.stats().hardware);
+    drop(stream);
+    t.pc().encoder = |_, _| Encoder::Works;
+    let stream = t.start();
+    t.viewer.wait_for_frames(3);
+    assert!(stream.stats().hardware);
 }
 
 #[test]
@@ -532,16 +800,7 @@ fn without_a_hardware_encoder_software_follows_quickly() {
     let stream = t.start();
     t.viewer.wait_for_frames(3);
     assert!(begin.elapsed() < PATIENCE / 2);
-    assert_eq!(
-        t.encoders(),
-        [
-            (H265, false),
-            (H265, false),
-            (H264, false),
-            (H264, false),
-            (H264, true)
-        ]
-    );
+    assert_eq!(t.encoders(), [(H265, false), (H264, false), (H264, true)]);
     let s = stream.stats();
     assert_eq!((s.hardware, s.codec), (false, Some(H264)));
     assert_eq!(s.error, "there is no such encoder");
@@ -553,10 +812,15 @@ fn a_viewer_that_only_plays_h265_is_told_why_it_gets_nothing() {
     let mut t = Test::new();
     t.codec = H265;
     t.pc().encoder = |_, _| Encoder::WontOpen;
-    let _stream = t.start();
+    let stream = t.start();
     let reason = t.viewer.wait_for_failure();
     assert!(reason.contains("cannot encode H.265"), "{reason}");
-    assert_eq!(t.encoders(), [(H265, false); 2]);
+    assert_eq!(t.encoders(), [(H265, false)]);
+    // For this viewer there is nothing else, so it is worth another try the next time.
+    drop(stream);
+    t.pc().encoder = |_, _| Encoder::Works;
+    let _stream = t.start();
+    t.viewer.wait_for_frames(1);
 }
 
 #[test]
@@ -583,7 +847,12 @@ fn encoders_that_stop_working_are_replaced() {
             let s = stream.stats();
             !s.hardware && s.frames_encoded >= 5
         });
-        assert_eq!(t.encoders(), [(H264, false), (H264, false), (H264, true)]);
+        // Only one that has worked is tried twice.
+        let tries: &[_] = match bad {
+            Encoder::Breaks => &[(H264, false), (H264, false), (H264, true)],
+            _ => &[(H264, false), (H264, true)],
+        };
+        assert_eq!(t.encoders(), tries);
         assert!(!stream.stats().error.is_empty());
         assert!(lock(&t.viewer.got).failed.is_empty());
         let restarts = if bad == Encoder::Breaks { 3 } else { 1 };
@@ -662,6 +931,21 @@ fn a_lost_device_starts_everything_again() {
 }
 
 #[test]
+fn a_device_that_is_lost_before_the_first_picture_says_nothing_about_the_encoder() {
+    let t = Test::new();
+    t.pc().blank = vec![Wgc];
+    let stream = t.start();
+    wait_until("an encoder", || !t.encoders().is_empty());
+    {
+        let mut pc = t.pc();
+        (pc.lost, pc.blank) = (true, Vec::new());
+    }
+    t.viewer.wait_for_frames(3);
+    assert_eq!(t.encoders(), [(H264, false); 2]);
+    assert!(stream.stats().hardware);
+}
+
+#[test]
 fn an_unplugged_display_is_noticed_and_may_come_back() {
     let t = Test::new();
     let _stream = t.start();
@@ -732,6 +1016,20 @@ fn a_driver_that_never_returns_ends_the_stream_but_not_the_program() {
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(t.viewer.frames(), frames);
     assert_eq!(lock(&t.viewer.got).failed.len(), 1);
+}
+
+#[test]
+fn a_driver_that_hangs_at_once_is_told_while_the_viewer_still_waits() {
+    let t = Test::new();
+    t.pc().hangs = true;
+    let begin = Instant::now();
+    let _stream = t.start();
+    let reason = t.viewer.wait_for_failure();
+    let took = begin.elapsed();
+    t.pc().hangs = false;
+    assert!(reason.contains("does not respond"), "{reason}");
+    // Not the ten seconds that it may take later.
+    assert!(took < Duration::from_secs(8), "{took:?}");
 }
 
 #[test]

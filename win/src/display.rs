@@ -49,6 +49,13 @@ impl Display {
         let desc = unsafe { output.GetDesc1() }.ok()?;
         Some(desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
     }
+
+    /// Tells this display's graphics card from others.
+    pub(crate) fn card(&self) -> String {
+        // SAFETY: a plain call on a live interface; the struct is returned by value.
+        let luid = unsafe { self.adapter.GetDesc1() }.map_or(LUID::default(), |d| d.AdapterLuid);
+        format!("{:x}:{:x}", luid.HighPart, luid.LowPart)
+    }
 }
 
 /// All displays that are part of the desktop. Empty when Windows reports none or refuses.

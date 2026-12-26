@@ -3,8 +3,8 @@
 // real screen, and its first lines say which threads there are.
 
 use crate::policy::{
-    CaptureChoice, CaptureOrder, EncoderSteps, FIRST_PICTURE, InFlight, KeyframeRequests, Method,
-    Next, Pace, needs_new_encoder, no_encoder_left, unplayable,
+    CaptureChoice, CaptureOrder, EncoderSteps, FIRST_PICTURE, Hardware, InFlight, KeyframeRequests,
+    Known, Method, Next, Pace, STALL_TIME, needs_new_encoder, no_encoder_left, unplayable,
 };
 use protocol::media::{
     EncodedFrame, FrameSink, StreamSettings, VideoCodec, VideoStats, VideoStream,
@@ -17,6 +17,12 @@ use std::time::{Duration, Instant};
 
 /// So many failures in a row end the stream. "In a row" means without a picture in between.
 const MOST_FAILURES: u32 = 15;
+/// The web client drops a connection that shows nothing for four seconds, and a reason that comes
+/// later reaches nobody. So without any picture there is no new try that would take longer.
+const NO_PICTURE: Duration = Duration::from_millis(3500);
+/// A viewer that leaves after so long without a picture from the encoder has seen that it does
+/// not work. One that works needs a few hundredths of a second.
+const SUSPICIOUS: Duration = Duration::from_secs(1);
 /// Pause before another try. The first try after a picture comes at once.
 const PAUSE: Duration = Duration::from_millis(300);
 /// How often to look whether the display is still there and as large as before.
@@ -28,15 +34,19 @@ const LONGEST_WAIT: Duration = Duration::from_millis(10);
 const GOOD_WHILE: Duration = Duration::from_secs(60);
 /// The video thread must make a step in this time, `STUCK` times over, or a driver call hangs.
 /// Counted in checks and not by the clock, because a PC that was asleep is not stuck. Opening an
-/// encoder can take a second or two, and closing a broken one takes up to four.
-const CHECK: Duration = Duration::from_secs(1);
-const STUCK: u32 = 10;
+/// encoder can take a second or two, and closing a broken one takes up to three.
+const CHECK: Duration = Duration::from_millis(500);
+const STUCK: u32 = 20;
+/// The same before the first picture, see `NO_PICTURE`.
+const STUCK_AT_FIRST: u32 = 6;
 /// How long dropping a stream waits for the video thread. It normally needs a few milliseconds.
 const STOP_LIMIT: Duration = Duration::from_secs(1);
 
 /// Opens the screen, again and again if need be. Lives on the video thread.
 pub trait Machine {
     type Screen: Screen;
+    /// Asked once, before the first `open`.
+    fn hardware(&mut self) -> Hardware;
     fn open(&mut self, method: Method, show_cursor: bool) -> Result<Self::Screen, OpenError>;
 }
 
@@ -106,11 +116,13 @@ pub trait Coder {
 
 /// Starts a stream and returns at once: whatever goes wrong later reaches `FrameSink::failed`.
 ///
-/// `hold` runs before anything is opened, and what it returns is dropped at the very end, on the
-/// same thread. `machine` runs on the video thread.
+/// `known` is what earlier streams found out about this PC. `hold` runs before anything is
+/// opened, and what it returns is dropped at the very end, on the same thread. `machine` runs on
+/// the video thread.
 pub fn start<M, H>(
     settings: StreamSettings,
     capture: CaptureChoice,
+    known: Arc<Mutex<Known>>,
     sink: Arc<dyn FrameSink>,
     hold: impl FnOnce() -> H + Send + 'static,
     machine: impl FnOnce() -> M + Send + 'static,
@@ -144,16 +156,37 @@ where
                 .name("video".into())
                 .spawn(move || {
                     let ended = Ended(control.clone());
+                    let mut machine = machine();
+                    let hardware = machine.hardware();
+                    let (order, encoders) = {
+                        let (mut known, card) = (lock(&known), &hardware.card);
+                        known.check(&hardware);
+                        let order = CaptureOrder::new(capture, known.capture(card));
+                        let bad = known.bad_encoders(card);
+                        let encoders = EncoderSteps::new(settings.codec, settings.fallback, bad);
+                        // What is not tried now shows in the figures, and this is why.
+                        if !known.reason(card).is_empty() {
+                            control.lock().stats.error =
+                                format!("{} (in an earlier session)", known.reason(card));
+                        }
+                        (order, encoders)
+                    };
                     let film = Film {
-                        machine: machine(),
+                        machine,
                         control,
                         sink: frames,
-                        capture: CaptureOrder::new(capture),
-                        encoders: EncoderSteps::new(settings.codec, settings.fallback),
+                        known,
+                        card: hardware.card,
+                        capture: order,
+                        encoders,
                         keys: KeyframeRequests::new(),
                         pace: Pace::new(wishes.fps),
                         wishes,
                         failures: 0,
+                        shown: false,
+                        begun: Instant::now(),
+                        tried: Instant::now(),
+                        recreated: false,
                     };
                     let result = film.run();
                     ended.0.end(result);
@@ -300,7 +333,11 @@ impl Control {
             let now = self.steps.load(Ordering::Relaxed);
             without = if now == steps { without + 1 } else { 0 };
             steps = now;
-            if without == STUCK {
+            let most = match shared.stats.frames_encoded {
+                0 => STUCK_AT_FIRST,
+                _ => STUCK,
+            };
+            if without >= most {
                 return Some("Windows or the graphics driver does not respond".into());
             }
         }
@@ -321,6 +358,9 @@ struct Film<M> {
     machine: M,
     control: Arc<Control>,
     sink: Arc<dyn FrameSink>,
+    known: Arc<Mutex<Known>>,
+    /// The graphics card, for `known`.
+    card: String,
     capture: CaptureOrder,
     encoders: EncoderSteps,
     keys: KeyframeRequests,
@@ -328,6 +368,13 @@ struct Film<M> {
     wishes: Wishes,
     /// In a row, see `MOST_FAILURES`.
     failures: u32,
+    /// The viewer got a picture.
+    shown: bool,
+    begun: Instant,
+    /// When the present try began, see `NO_PICTURE`.
+    tried: Instant,
+    /// The screen that was open before had to be opened again and gave no picture.
+    recreated: bool,
 }
 
 /// Why the screen that was open is not filmed any longer.
@@ -335,7 +382,11 @@ enum Cut {
     Stopped,
     /// The display is gone or has another size. Normal, unless it goes on like that.
     Changed,
-    Failed(String),
+    Failed {
+        reason: String,
+        /// There is something else that has not been tried yet.
+        untried: bool,
+    },
     /// Nothing is left to try.
     GiveUp(String),
 }
@@ -351,36 +402,50 @@ impl<M: Machine> Film<M> {
                     self.control.lock().stats.capture = method.as_str().into();
                     self.film(&mut screen)
                 }
-                Err(e) => {
-                    if e.capture {
-                        self.capture.failed();
-                    }
-                    Cut::Failed(e.reason)
-                }
+                Err(e) => Cut::Failed {
+                    untried: e.capture && self.capture_failed(&e.reason),
+                    reason: e.reason,
+                },
             };
             self.control.lock().stats.capture.clear();
             match cut {
                 Cut::Stopped => break,
                 Cut::GiveUp(reason) => return Err(reason),
-                Cut::Failed(reason) => self.failure(reason)?,
+                Cut::Failed { reason, untried } => self.failure(reason, untried)?,
                 Cut::Changed if self.failures == 0 => self.failures = 1,
-                Cut::Changed => self.failure("The display keeps changing".into())?,
+                Cut::Changed => self.failure("The display keeps changing".into(), false)?,
             }
         }
         Ok(())
     }
 
-    /// Counts a failure and pauses. An error means that it was one too many.
-    fn failure(&mut self, reason: String) -> Result<(), String> {
+    /// Counts a failure and pauses before the same is tried again. An error means that it was
+    /// one too many.
+    fn failure(&mut self, reason: String, untried: bool) -> Result<(), String> {
         self.failures += 1;
         self.control.lock().stats.error.clone_from(&reason);
-        if self.failures >= MOST_FAILURES {
-            return Err(reason);
+        if !untried {
+            let too_late = !self.shown && self.begun.elapsed() + self.tried.elapsed() > NO_PICTURE;
+            if too_late || self.failures >= MOST_FAILURES {
+                return Err(reason);
+            }
+            if self.failures > 1 {
+                self.control.pause(PAUSE);
+            }
         }
-        if self.failures > 1 {
-            self.control.pause(PAUSE);
-        }
+        self.tried = Instant::now();
         Ok(())
+    }
+
+    /// The way of capturing does not work. True when there is another one to try.
+    fn capture_failed(&mut self, reason: &str) -> bool {
+        let before = self.capture.method();
+        let untried = self.capture.failed();
+        let next = self.capture.method();
+        if next != before {
+            lock(&self.known).capture_failed(&self.card, next, reason);
+        }
+        untried
     }
 
     /// Captures and encodes until something about the screen has to change.
@@ -393,6 +458,12 @@ impl<M: Machine> Film<M> {
         let (mut seen, mut waiting) = (false, None);
         loop {
             if self.control.stopped() {
+                if let Some(silent) = &encoder
+                    && !silent.works()
+                    && silent.since.is_some_and(|t| t.elapsed() >= SUSPICIOUS)
+                {
+                    self.remember("the encoder gave no picture until the viewer left");
+                }
                 return Cut::Stopped;
             }
             self.control.step();
@@ -412,6 +483,7 @@ impl<M: Machine> Film<M> {
                 .is_some_and(|e| needs_new_encoder(e.fps, fps))
             {
                 encoder = None;
+                self.control.step();
             }
             // Opened before the first picture is there, so that it does not wait for this.
             let running = match &mut encoder {
@@ -424,37 +496,47 @@ impl<M: Machine> Film<M> {
                     },
                 },
             };
+            if seen {
+                running.since.get_or_insert(now);
+            }
             let works = running.works();
             if works {
                 self.failures = 0;
+                self.shown = true;
+                if !running.noted && !self.encoders.software() {
+                    lock(&self.known).encoder_worked(&self.card, self.encoders.codec());
+                }
+                running.noted = true;
                 if now.saturating_duration_since(running.opened) >= GOOD_WHILE {
                     self.encoders.worked();
                 }
             }
             if let Some(reason) = running.problem(now) {
+                // Remembered before it is closed, because that can take longer than the viewer
+                // waits.
+                let cut = self.encoder_failed(screen, works, reason);
                 encoder = None;
-                match self.encoder_failed(screen, works, reason) {
+                match cut {
                     Some(cut) => return cut,
                     None => continue,
                 }
             }
             running.set_bitrate(self.wishes.bitrate);
 
+            // Before the first picture the encoder has nothing to do with it.
+            let blameless = works || running.fresh;
             let room = running.room(self.sink.backlog(), now);
             let key = running.fresh || self.keys.due(now);
             let wait = match self.pace.next(now, room, key) {
                 Next::Submit { again } => {
                     if let Err(reason) = screen.prepare() {
-                        return if screen.lost() {
-                            self.device_lost(works)
-                        } else {
-                            Cut::Failed(reason)
-                        };
+                        return self.capture_broke(screen, seen, blameless, reason);
                     }
                     let at = if again { now } else { captured_at };
                     if let Err(reason) = running.submit(screen, at, now, key) {
+                        let cut = self.encoder_failed(screen, works, reason);
                         encoder = None;
-                        match self.encoder_failed(screen, works, reason) {
+                        match cut {
                             Some(cut) => return cut,
                             None => continue,
                         }
@@ -472,21 +554,50 @@ impl<M: Machine> Film<M> {
             match screen.next(wait) {
                 Ok(Seen::Picture(at)) => {
                     seen = true;
+                    self.recreated = false;
                     captured_at = at;
                     if self.pace.captured(Instant::now()) {
                         self.control.lock().stats.frames_dropped += 1;
                     }
                 }
                 Ok(Seen::Nothing) if !seen && since.elapsed() >= FIRST_PICTURE => {
-                    let method = self.capture.method().as_str();
-                    self.capture.failed();
-                    return Cut::Failed(format!("{method} gave no picture of the screen"));
+                    let reason = format!("{} gave no picture of the screen", self.method());
+                    return self.capture_broke(screen, seen, blameless, reason);
                 }
                 Ok(Seen::Nothing) => {}
-                Ok(Seen::Recreate) if screen.lost() => return self.device_lost(works),
-                Ok(Seen::Recreate) => return Cut::Changed,
-                Err(reason) => return Cut::Failed(reason),
+                Ok(Seen::Recreate) if screen.lost() => return self.device_lost(blameless),
+                // Once is normal: the display has just changed.
+                Ok(Seen::Recreate) if seen || !std::mem::replace(&mut self.recreated, true) => {
+                    return Cut::Changed;
+                }
+                Ok(Seen::Recreate) => {
+                    let reason = format!("{} starts again and again", self.method());
+                    return self.capture_broke(screen, seen, blameless, reason);
+                }
+                Err(reason) => return self.capture_broke(screen, seen, blameless, reason),
             }
+        }
+    }
+
+    fn method(&self) -> &'static str {
+        self.capture.method().as_str()
+    }
+
+    /// There will be no more pictures from this screen. If there never was one, the way of
+    /// capturing is to blame, unless the device is gone.
+    fn capture_broke(
+        &mut self,
+        screen: &M::Screen,
+        seen: bool,
+        encoder_blameless: bool,
+        reason: String,
+    ) -> Cut {
+        if screen.lost() {
+            return self.device_lost(encoder_blameless);
+        }
+        Cut::Failed {
+            untried: !seen && self.capture_failed(&reason),
+            reason,
         }
     }
 
@@ -518,22 +629,38 @@ impl<M: Machine> Film<M> {
         if screen.lost() {
             return Some(self.device_lost(worked));
         }
+        if !worked {
+            self.remember(&reason);
+        }
         let codec = self.encoders.codec();
-        if !self.encoders.failed() {
+        if !self.encoders.failed(worked) {
             return Some(Cut::GiveUp(no_encoder_left(codec, &reason)));
         }
-        self.failure(reason).err().map(Cut::GiveUp)
+        self.failure(reason, !worked).err().map(Cut::GiveUp)
     }
 
-    /// The device is gone, and everything on it. If the encoder never gave a picture, it may be
-    /// what crashed the driver, so the next one is tried.
-    fn device_lost(&mut self, encoder_worked: bool) -> Cut {
+    /// The device is gone, and everything on it. If the encoder had something to do and never
+    /// gave a picture, it may be what crashed the driver, so the next one is tried.
+    fn device_lost(&mut self, encoder_blameless: bool) -> Cut {
         const REASON: &str = "The graphics driver stopped working";
-        let codec = self.encoders.codec();
-        if !encoder_worked && !self.encoders.failed() {
-            return Cut::GiveUp(no_encoder_left(codec, REASON));
+        if !encoder_blameless {
+            self.remember(REASON);
+            let codec = self.encoders.codec();
+            if !self.encoders.failed(false) {
+                return Cut::GiveUp(no_encoder_left(codec, REASON));
+            }
         }
-        Cut::Failed(REASON.into())
+        Cut::Failed {
+            reason: REASON.into(),
+            untried: !encoder_blameless,
+        }
+    }
+
+    /// The present encoder never gave a picture. Later streams do not begin with it.
+    fn remember(&self, reason: &str) {
+        if !self.encoders.software() {
+            lock(&self.known).encoder_failed(&self.card, self.encoders.codec(), reason);
+        }
     }
 
     fn open_encoder(
@@ -577,7 +704,9 @@ impl<M: Machine> Film<M> {
             fps,
             bitrate: setup.bitrate,
             opened,
+            since: None,
             fresh: true,
+            noted: false,
         })
     }
 }
@@ -590,8 +719,12 @@ struct Encoding<C> {
     fps: u32,
     bitrate: u32,
     opened: Instant,
+    /// Since when there is a picture that it can take.
+    since: Option<Instant>,
     /// No picture was submitted yet. The first one has to become a keyframe.
     fresh: bool,
+    /// That it works is in `Film::known`.
+    noted: bool,
 }
 
 /// Shared with the encoder's thread.
@@ -619,10 +752,16 @@ impl<C: Coder> Encoding<C> {
         }
         let credits = self.coder.credits();
         let mut work = lock(&self.work);
-        if work.inside.stalled(credits, now) {
-            return Some("the encoder stopped giving pictures".into());
+        if work.problem.is_some() {
+            return work.problem.clone();
         }
-        work.problem.clone()
+        // By the clock alone: on a screen that stands still it gets few pictures.
+        let silent = |since| now.saturating_duration_since(since) >= STALL_TIME;
+        if !work.works && self.since.is_some_and(silent) {
+            return Some("the encoder gave no picture".into());
+        }
+        let stalled = work.inside.stalled(credits, now);
+        stalled.then(|| "the encoder stopped giving pictures".into())
     }
 
     fn set_bitrate(&mut self, bitrate: u32) {

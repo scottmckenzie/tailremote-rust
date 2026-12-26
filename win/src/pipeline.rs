@@ -22,19 +22,19 @@ use crate::capture::dxgi::Dxgi;
 use crate::capture::wgc::Wgc;
 use crate::capture::{Capture, Captured};
 use crate::convert::Converter;
-use crate::display::{create_device, displays, find, place};
+use crate::display::{Display, create_device, displays, place};
 use crate::encode::{Encoder, EncoderConfig};
-use crate::mouse::Mouse;
-use crate::policy::{CaptureChoice, Method, Rect, offered_codecs};
+use crate::mouse::{self, Mouse};
+use crate::policy::{CaptureChoice, Hardware, Known, Method, Rect, offered_codecs};
 use crate::stream::{self, Coder, Machine, OpenError, Screen, Seen, Setup};
 use crate::sys::{finish_within, wide};
 use protocol::media::{
     DisplayInfo, EncodedFrame, FrameSink, InputSink, Platform, StreamSettings, VideoCodec,
     VideoStream,
 };
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
@@ -47,6 +47,9 @@ use windows::Win32::System::Threading::{
     PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
     ProcessPowerThrottling, SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    HWND_BROADCAST, SC_MONITORPOWER, SendNotifyMessageW, WM_SYSCOMMAND,
+};
 use windows::core::PWSTR;
 
 /// How long the test for H.265 may take when the program starts.
@@ -57,6 +60,8 @@ pub struct WindowsPlatform {
     capture: CaptureChoice,
     codecs: Vec<VideoCodec>,
     no_h265: Option<String>,
+    /// What the streams so far found out.
+    known: Arc<Mutex<Known>>,
 }
 
 impl WindowsPlatform {
@@ -71,6 +76,7 @@ impl WindowsPlatform {
             capture,
             codecs: offered_codecs(codec, no_h265.is_none()),
             no_h265,
+            known: Arc::default(),
         }
     }
 
@@ -107,12 +113,17 @@ impl Platform for WindowsPlatform {
         sink: Arc<dyn FrameSink>,
     ) -> Result<Box<dyn VideoStream>, String> {
         let display = settings.display_id.clone();
-        stream::start(settings, self.capture, sink, Awake::new, move || {
+        let machine = move || {
             // SAFETY: the pseudo handle of this thread is always valid. When it fails, the
             // thread has its normal priority, which only matters on a busy PC.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-            Pc { display }
-        })
+            Pc {
+                display,
+                listed: None,
+            }
+        };
+        let known = self.known.clone();
+        stream::start(settings, self.capture, known, sink, Awake::new, machine)
     }
 
     fn input(&self, display_id: &str) -> Result<Box<dyn InputSink>, String> {
@@ -160,6 +171,7 @@ struct Awake {
 
 impl Awake {
     fn new() -> Self {
+        wake_display();
         // Windows 11 may ignore the timer wish of a program whose window is hidden. This says
         // that it must not. It stays set: without such a wish it means nothing.
         let honour = PROCESS_POWER_THROTTLING_STATE {
@@ -199,20 +211,50 @@ impl Drop for Awake {
     }
 }
 
+/// Switches the display on if it is asleep, which the wish of `Awake` alone does not do. The
+/// same as upstream's `wakeDisplay`. Nobody waits for it here: a display that is on must not
+/// lose time, and one that needs a second gives its first picture then.
+fn wake_display() {
+    // Minus one is "on".
+    let (command, on) = (WPARAM(SC_MONITORPOWER as usize), LPARAM(-1));
+    // SAFETY: a message without pointers. The call does not wait for the windows of other
+    // threads, and this thread has none.
+    let _ = unsafe { SendNotifyMessageW(HWND_BROADCAST, WM_SYSCOMMAND, command, on) };
+    mouse::nudge();
+}
+
 struct Pc {
     display: String,
+    /// The displays as `hardware` found them. The first `open` follows at once and uses them.
+    listed: Option<Vec<Display>>,
 }
 
 impl Machine for Pc {
     type Screen = PcScreen;
 
+    fn hardware(&mut self) -> Hardware {
+        let displays = displays();
+        let card = displays.iter().find(|d| d.info.id == self.display);
+        let line = |d: &Display| {
+            let (id, w, h) = (&d.info.id, d.info.pixel_width, d.info.pixel_height);
+            format!("{id} {w}x{h} {}", d.card())
+        };
+        let hardware = Hardware {
+            card: card.map_or(String::new(), Display::card),
+            all: displays.iter().map(line).collect::<Vec<_>>().join(", "),
+        };
+        self.listed = Some(displays);
+        hardware
+    }
+
     fn open(&mut self, method: Method, show_cursor: bool) -> Result<PcScreen, OpenError> {
         let error = |capture| move |reason| OpenError { reason, capture };
+        let gone = || error(false)(format!("{} is gone", self.display));
         // Looked up again each time: after a change everything about it can be different.
-        let display = find(&self.display).map_err(error(false))?;
-        let place = place(display.monitor)
-            .ok_or_else(|| format!("{} is gone", self.display))
-            .map_err(error(false))?;
+        let displays = self.listed.take().unwrap_or_else(displays);
+        let display = displays.into_iter().find(|d| d.info.id == self.display);
+        let display = display.ok_or_else(gone)?;
+        let place = place(display.monitor).ok_or_else(gone)?;
         let device = create_device(&display.adapter).map_err(error(false))?;
         // Encoders take only even sizes. The converter scales away the odd row or column.
         let size = (
@@ -236,6 +278,8 @@ impl Machine for Pc {
             place,
             size,
             refresh_rate: display.info.refresh_rate,
+            #[cfg(test)]
+            steps: tests::Steps::default(),
         })
     }
 }
@@ -255,6 +299,8 @@ struct PcScreen {
     place: (String, Rect),
     size: (u32, u32),
     refresh_rate: u32,
+    #[cfg(test)]
+    steps: tests::Steps,
 }
 
 impl Screen for PcScreen {
@@ -275,6 +321,8 @@ impl Screen for PcScreen {
                 captured_at,
             } => {
                 self.newest = Some(texture);
+                #[cfg(test)]
+                self.steps.came(captured_at);
                 Seen::Picture(captured_at)
             }
             Captured::Nothing => Seen::Nothing,
@@ -314,6 +362,8 @@ impl Screen for PcScreen {
 
     fn prepare(&mut self) -> Result<(), String> {
         if let Some(picture) = &self.newest {
+            #[cfg(test)]
+            self.steps.wait_ended();
             self.nv12 = Some(self.converter.convert(picture)?.clone());
             self.newest = None;
         }
@@ -322,7 +372,10 @@ impl Screen for PcScreen {
 
     fn submit(&mut self, coder: &Encoder, captured_at: Instant, key: bool) -> Result<(), String> {
         let nv12 = self.nv12.as_ref().ok_or("there is no picture yet")?;
-        coder.submit(nv12, captured_at, key)
+        coder.submit(nv12, captured_at, key)?;
+        #[cfg(test)]
+        self.steps.submitted(captured_at);
+        Ok(())
     }
 }
 
@@ -353,6 +406,62 @@ mod tests {
     use crate::testing::{is_wine, one_at_a_time, say, skipped};
     use protocol::media::has_parameter_sets;
     use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+
+    /// Where the milliseconds of each new picture went, in the order in which they passed.
+    /// Only the films of the real screen write here, one at a time.
+    static PASSED: Mutex<Vec<Passed>> = Mutex::new(Vec::new());
+
+    struct Passed {
+        captured_at: Instant,
+        /// Its age when it came.
+        age: Duration,
+        /// How long it then waited, for its turn or for the encoder.
+        wait: Duration,
+        /// Conversion and the call of the encoder.
+        hand_over: Duration,
+        submitted: Instant,
+    }
+
+    /// The times of the newest picture.
+    #[derive(Default)]
+    pub(super) struct Steps {
+        came: Option<(Instant, Instant)>,
+        wait_ended: Option<Instant>,
+    }
+
+    impl Steps {
+        pub(super) fn came(&mut self, captured_at: Instant) {
+            self.came = Some((captured_at, Instant::now()));
+        }
+
+        pub(super) fn wait_ended(&mut self) {
+            self.wait_ended = Some(Instant::now());
+        }
+
+        pub(super) fn submitted(&mut self, captured_at: Instant) {
+            let (came, ended) = (self.came.take(), self.wait_ended.take());
+            // A picture that is sent again has another time and passed long ago.
+            let Some(((captured, came), ended)) = came.zip(ended) else {
+                return;
+            };
+            if captured == captured_at {
+                let now = Instant::now();
+                PASSED.lock().unwrap().push(Passed {
+                    captured_at,
+                    age: came.saturating_duration_since(captured),
+                    wait: ended - came,
+                    hand_over: now - ended,
+                    submitted: now,
+                });
+            }
+        }
+    }
+
+    /// "p50/p95" in milliseconds.
+    fn half_and_most(times: &[Duration]) -> String {
+        let ms = |p| percentile(times, p).unwrap_or_default().as_secs_f64() * 1000.0;
+        format!("{:.1}/{:.1}", ms(50), ms(95))
+    }
 
     #[derive(Default)]
     struct Viewer {
@@ -454,14 +563,38 @@ mod tests {
         // Longer than the time in which the first keyframe answers all requests.
         std::thread::sleep(Duration::from_millis(500));
         let before = viewer.lock().frames.len();
+        PASSED.lock().unwrap().clear();
         let filmed = Instant::now();
         std::thread::sleep(Duration::from_secs(3));
-        let (rate, half) = {
+        let (rate, whole, encoding) = {
             let got = viewer.lock();
             let new = &got.frames[before..];
-            let ages: Vec<_> = new.iter().map(|f| f.encoded_at - f.captured_at).collect();
             let rate = new.len() as f64 / filmed.elapsed().as_secs_f64();
-            (rate, percentile(&ages, 50).unwrap_or_default())
+            let whole: Vec<_> = new.iter().map(|f| f.encoded_at - f.captured_at).collect();
+            let passed = PASSED.lock().unwrap();
+            let encoding: Vec<_> = new
+                .iter()
+                .filter_map(|f| {
+                    let p = passed.iter().find(|p| p.captured_at == f.captured_at)?;
+                    Some(f.encoded_at.saturating_duration_since(p.submitted))
+                })
+                .collect();
+            (rate, half_and_most(&whole), encoding)
+        };
+        let steps = {
+            let passed = PASSED.lock().unwrap();
+            let times = |f: fn(&Passed) -> Duration| {
+                half_and_most(&passed.iter().map(f).collect::<Vec<_>>())
+            };
+            format!(
+                "{} new pictures, age when they came {}, wait for the encoder {}, conversion \
+                 and hand-over {}, encoding {}",
+                passed.len(),
+                times(|p| p.age),
+                times(|p| p.wait),
+                times(|p| p.hand_over),
+                half_and_most(&encoding),
+            )
         };
         for _ in 0..50 {
             stream.request_keyframe();
@@ -495,9 +628,9 @@ mod tests {
         assert!(got.frames.iter().all(|f| f.sets || !f.key));
         assert!(rate > 5.0, "only {rate:.1} frames per second");
         say(&format!(
-            "video chain {name}: {rate:.1} frames per second, capture to encoded p50 {:.1} ms, \
-             first frame after {:.0} ms, stopped in {:.0} ms, {} dropped, {} ({})",
-            half.as_secs_f64() * 1000.0,
+            "video chain {name}: {rate:.1} frames per second, capture to encoded {whole} ms \
+             (p50/p95), of these: {steps}; first frame after {:.0} ms, stopped in {:.0} ms, {} \
+             dropped, {} ({})",
             first.as_secs_f64() * 1000.0,
             stopped.as_secs_f64() * 1000.0,
             stats.frames_dropped,
