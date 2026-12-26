@@ -1,7 +1,9 @@
 // `tailremote flash`: a full-screen window that turns black or white on each left button press.
 // The click-delay script (tools/click-latency.js) watches the streamed picture of it, so the
-// window must change as soon as the press reaches it and do nothing else: no timers, no
-// animation, no double-click handling (a second press of a double click is a press too).
+// window must change as soon as the press reaches it and do nothing else: no animation, no
+// double-click handling (a second press of a double click is a press too). Its one timer repaints
+// the present colour for a short while after the start and then ends, so that nothing happens
+// while a delay is measured.
 
 use crate::sys::failed;
 use std::cell::Cell;
@@ -14,10 +16,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, HWND_TOPMOST, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
-    SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TranslateMessage, UnregisterClassW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
+    GetSystemMetrics, HWND_TOPMOST, KillTimer, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
+    SM_CYSCREEN, SW_SHOW, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, UnregisterClassW, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, w};
 
@@ -26,16 +29,33 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 const CLASS: PCWSTR = w!("tailremote-flash");
 
+// On real Windows the first paint is sometimes lost: WM_PAINT runs, and the window still shows
+// what was on the screen before it, until something invalidates it again. Nothing would. So the
+// window repaints itself, 2 s long, which holds whether the paint came before the desktop had
+// the window's surface or was dropped for another passing reason. A repaint in the same colour
+// changes no pixel.
+const REPAINT_TIMER: usize = 1;
+const REPAINT_EVERY_MS: u32 = 100;
+const REPAINTS: u32 = 20;
+
 /// How many presses have changed the colour. The tests count with it.
 #[cfg(test)]
 static PRESSES: AtomicU32 = AtomicU32::new(0);
 /// How often the window was painted, for a test that cannot find the colour to say.
 #[cfg(test)]
 static PAINTS: AtomicU32 = AtomicU32::new(0);
+/// How often the timer repainted.
+#[cfg(test)]
+static TICKS: AtomicU32 = AtomicU32::new(0);
+/// What the first and the latest paint got from Windows.
+#[cfg(test)]
+static PAINTED: std::sync::Mutex<[String; 2]> =
+    std::sync::Mutex::new([String::new(), String::new()]);
 
 thread_local! {
     // The window belongs to the thread that runs `run_flash`, and so does this.
     static WHITE: Cell<bool> = const { Cell::new(false) };
+    static REPAINTED: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Opens the window and serves it until Esc is pressed.
@@ -53,10 +73,13 @@ pub fn run_flash() -> Result<(), String> {
         return Err(failed("RegisterClassW", &Error::from_thread()));
     }
     WHITE.set(false);
+    REPAINTED.set(0);
     #[cfg(test)]
     {
         PRESSES.store(0, Ordering::SeqCst);
         PAINTS.store(0, Ordering::SeqCst);
+        TICKS.store(0, Ordering::SeqCst);
+        *PAINTED.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
     }
     let result = serve(instance.into());
     // SAFETY: this thread made the class, and its window is gone.
@@ -102,6 +125,8 @@ fn serve(instance: HINSTANCE) -> Result<(), String> {
         let _ = SetForegroundWindow(window);
         let _ = SetFocus(Some(window));
         let _ = UpdateWindow(window);
+        // Without a timer the window is as good as before, so a refusal is no error.
+        SetTimer(Some(window), REPAINT_TIMER, REPAINT_EVERY_MS, None);
     }
     let mut message = MSG::default();
     loop {
@@ -120,6 +145,33 @@ fn serve(instance: HINSTANCE) -> Result<(), String> {
     }
 }
 
+/// Paints the whole window now, inside the present message, and not when the queue happens to
+/// be empty.
+fn repaint(window: HWND) {
+    // SAFETY: plain calls on a window of this thread.
+    unsafe {
+        let _ = InvalidateRect(Some(window), None, false);
+        let _ = UpdateWindow(window);
+    }
+}
+
+/// For the tests: what Windows made of one paint, read before the paint ends.
+#[cfg(test)]
+fn record(context: HDC, filled: i32, paint: &PAINTSTRUCT, area: &RECT) {
+    // SAFETY: the context is the live one of this paint.
+    let pixel = unsafe { GetPixel(context, area.right / 2, area.bottom / 2) }.0;
+    let what = format!(
+        "BeginPaint {}, FillRect {filled}, rcPaint {:?}, pixel after the fill {pixel:08x}",
+        if context.0.is_null() { "failed" } else { "ok" },
+        paint.rcPaint,
+    );
+    let mut painted = PAINTED.lock().unwrap_or_else(|e| e.into_inner());
+    if painted[0].is_empty() {
+        painted[0] = what.clone();
+    }
+    painted[1] = what;
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
@@ -131,17 +183,22 @@ unsafe extern "system" fn window_proc(
             WHITE.set(!WHITE.get());
             #[cfg(test)]
             PRESSES.fetch_add(1, Ordering::SeqCst);
-            // Paint now, inside this message, and not when the queue happens to be empty.
-            // SAFETY: the window is ours and this is its thread.
-            unsafe {
-                let _ = InvalidateRect(Some(window), None, false);
-                let _ = UpdateWindow(window);
+            repaint(window);
+            LRESULT(0)
+        }
+        // Timer messages wait until no input is queued, so a press is never held up by one.
+        WM_TIMER if wparam.0 == REPAINT_TIMER => {
+            repaint(window);
+            REPAINTED.set(REPAINTED.get() + 1);
+            #[cfg(test)]
+            TICKS.fetch_add(1, Ordering::SeqCst);
+            if REPAINTED.get() >= REPAINTS {
+                // SAFETY: the timer of our own window.
+                let _ = unsafe { KillTimer(Some(window), REPAINT_TIMER) };
             }
             LRESULT(0)
         }
         WM_PAINT => {
-            #[cfg(test)]
-            PAINTS.fetch_add(1, Ordering::SeqCst);
             let mut paint = PAINTSTRUCT::default();
             let mut area = RECT::default();
             // SAFETY: the window is ours; `paint` and `area` are live locals, and the device
@@ -154,11 +211,16 @@ unsafe extern "system" fn window_proc(
                 } else {
                     BLACK_BRUSH
                 };
-                FillRect(context, &area, HBRUSH(GetStockObject(stock).0));
+                let _filled = FillRect(context, &area, HBRUSH(GetStockObject(stock).0));
+                #[cfg(test)]
+                record(context, _filled, &paint, &area);
                 let _ = EndPaint(window, &paint);
                 // GDI collects commands; the desktop must see them now.
                 let _ = GdiFlush();
             }
+            // Counted when done, so that a test that sees the count can read the colour.
+            #[cfg(test)]
+            PAINTS.fetch_add(1, Ordering::SeqCst);
             LRESULT(0)
         }
         // The whole window is painted in WM_PAINT. Erasing first would flash.
@@ -184,6 +246,9 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+#[cfg(test)]
+use windows::Win32::Graphics::Gdi::{GetPixel, HDC};
+
 // The one time limit of all tests.
 #[cfg(test)]
 #[path = "../../net/tests/common/patience.rs"]
@@ -192,14 +257,15 @@ mod patience;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::Graphics::Gdi::{
-        BITSPIXEL, GetClipBox, GetDC, GetDeviceCaps, GetMonitorInfoW, GetPixel,
-        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ReleaseDC,
+        BITSPIXEL, GetClipBox, GetDC, GetDeviceCaps, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY,
+        MONITORINFO, MonitorFromPoint, ReleaseDC,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW,
@@ -311,6 +377,10 @@ mod tests {
             let (mut frame, mut client, mut clip) = Default::default();
             let mut cloaked = 0u32;
             let mut class = [0u16; 64];
+            let painted = PAINTED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
             // SAFETY: every pointer is to a live local of the size that is passed, each device
             // context is released after its use, and the rest are plain calls.
             unsafe {
@@ -339,7 +409,8 @@ mod tests {
                     "last read from the window {read:08x} (at 0,0: {corner:08x}), from the screen \
                      {shown:08x} at {depth} bits; window {frame:?}, client {client:?}, clip box \
                      {clip:?} (region type {region}); in front: {}, visible: {}, cloaked: \
-                     {cloaked} ({}), window at that point: {} '{}'; painted {} times, {} presses",
+                     {cloaked} ({}), window at that point: {} '{}'; painted {} times, {} presses, \
+                     {} repaints by the timer; first paint: {}; latest paint: {}",
                     GetForegroundWindow() == window,
                     IsWindowVisible(window).as_bool(),
                     cloak.map_or_else(|e| format!("error {:08x}", e.code().0), |()| "ok".into()),
@@ -347,6 +418,9 @@ mod tests {
                     String::from_utf16_lossy(&class[..length]),
                     PAINTS.load(Ordering::SeqCst),
                     PRESSES.load(Ordering::SeqCst),
+                    TICKS.load(Ordering::SeqCst),
+                    painted[0],
+                    painted[1],
                 )
             }
         }
@@ -442,6 +516,56 @@ mod tests {
             rect.bottom - rect.top - 1,
             BLACK,
         );
+        flash.escape().expect("run_flash");
+    }
+
+    /// Losing the first paint happens now and then, so one start proves nothing. All starts are
+    /// tried, and the counts are written past the test harness, which keeps what tests print.
+    #[test]
+    fn every_start_is_black() {
+        let began = Instant::now();
+        let (mut starts, mut late, mut never) = (0, 0, 0);
+        let mut first = None;
+        while began.elapsed() < Duration::from_secs(10) {
+            let flash = Flash::start();
+            wait_for("the first paint", || PAINTS.load(Ordering::SeqCst) > 0);
+            let (x, y) = flash.centre();
+            let read = flash.pixel(x, y);
+            starts += 1;
+            if read != BLACK {
+                late += 1;
+                first.get_or_insert_with(|| flash.state(x, y, read));
+                // Longer than the repaints last.
+                let end = Instant::now() + Duration::from_secs(3);
+                while flash.pixel(x, y) != BLACK && Instant::now() < end {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if flash.pixel(x, y) != BLACK {
+                    never += 1;
+                }
+            }
+            flash.escape().expect("run_flash");
+        }
+        let counts = format!(
+            "flash starts: {starts}, not black after the first paint: {late}, never black: {never}"
+        );
+        let _ = writeln!(std::io::stderr(), "{counts}");
+        if let Some(state) = &first {
+            let _ = writeln!(
+                std::io::stderr(),
+                "flash starts, the first that was not: {state}"
+            );
+        }
+        assert_eq!(never, 0, "{counts}; the first: {first:?}");
+    }
+
+    /// A repaint during a measurement would put a frame into the stream that no press asked for.
+    #[test]
+    fn the_repaints_end() {
+        let flash = Flash::start();
+        wait_for("the repaints", || TICKS.load(Ordering::SeqCst) == REPAINTS);
+        thread::sleep(Duration::from_millis(u64::from(3 * REPAINT_EVERY_MS)));
+        assert_eq!(TICKS.load(Ordering::SeqCst), REPAINTS);
         flash.escape().expect("run_flash");
     }
 

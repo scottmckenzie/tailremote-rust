@@ -4,8 +4,8 @@
 # runs the program's self-test. Unlike tools/wine-tests.sh this uses the crypto of the shipped
 # program (wincrypto, no net/test-crypto), which Wine cannot do. A machine with no graphics card
 # has no hardware encoder, so the self-test must end by itself with exit code 1 and a complete
-# report. Whether capture works there is left to the report. Writes selftest-output.txt and
-# selftest-report.txt to the repository root, for a job to keep.
+# report. Capture, conversion and the software encoder do work there and must go on to. Writes
+# selftest-output.txt and selftest-report.txt to the repository root, for a job to keep.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -67,6 +67,8 @@ for exe in "${programs[@]}"; do
         failed=1
         show "$out"
     }
+    # How often the flash window's first paint was lost, also when all tests pass.
+    grep -a 'flash starts' "$out" || true
 done
 check_all_found || failed=1
 echo "$total tests passed in all"
@@ -79,6 +81,18 @@ cargo build --locked --profile quick --bin tailremote 2>&1 | tail -n 5
 run_program selftest-output.txt 120 "$exe" selftest
 
 problems=$(selftest_problems "$code" 120 selftest-output.txt "$report")
+# What a machine without a graphics card has shown it can do. Not in the shared rules: Wine can
+# do none of it.
+clean=$work/selftest-clean.txt
+tr -d '\r' <selftest-output.txt >"$clean"
+for check in 'capture wgc' 'capture dxgi' 'conversion'; do
+    grep -q "PASS $check on " "$clean" || problems+=$'\n'"    no 'PASS $check'"
+done
+# The software encoder must run and begin with a keyframe that has parameter sets. Its speed is
+# not judged: it takes most of a frame's time on this machine, which other jobs share.
+sed -n '/starting H264 software encoder/,/[SL] H264 software encoder/p' "$clean" |
+    grep -q 'first output is a keyframe: yes, with parameter sets: yes' ||
+    problems+=$'\n'"    the software encoder gave no first keyframe with parameter sets"
 [ ! -f "$report" ] || cp "$report" selftest-report.txt
 # The whole report, whether it passes or not: what capture and the encoder did here is the news.
 echo "---- selftest: exit code $code after $seconds s ----"

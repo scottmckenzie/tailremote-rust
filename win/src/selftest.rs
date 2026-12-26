@@ -370,13 +370,6 @@ fn list_displays(log: &Log<Found>) -> Result<Found, String> {
     let found = displays();
     for d in &found {
         log.line(describe_display(d));
-        // A device that cannot be made at all is for the checks to report.
-        if create_device(&d.adapter).is_ok_and(|device| !has_video_support(&device)) {
-            log.line(format!(
-                "{}: this card has no video support, so there is no hardware encoding on it",
-                d.info.id
-            ));
-        }
     }
     if found.is_empty() {
         return Err("Windows reports none".into());
@@ -835,6 +828,13 @@ impl Picture {
 fn check_conversion(target: &Target, log: &Log<String>) -> Result<String, String> {
     let (width, height) = (target.width, target.height);
     let device = create_device(&find(&target.id)?.adapter)?;
+    // Said here, where a device is made anyway: a driver that hangs costs this check only.
+    if !has_video_support(&device) {
+        log.line(format!(
+            "{}: this card has no video support, so there is no hardware encoding on it",
+            target.id
+        ));
+    }
     let picture = Picture::new(&device, width, height)?;
     let mut converter = Converter::new(&device, width, height)?;
     let nv12 = converter.convert(&picture.texture)?;
