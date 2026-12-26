@@ -47,6 +47,13 @@ pub trait Machine {
     type Screen: Screen;
     /// Asked once, before the first `open`.
     fn hardware(&mut self) -> Hardware;
+    /// Whether the display was on for sure when the stream started. One that has to wake up
+    /// gives no picture at first, and that says nothing about the way of capturing.
+    fn awake(&self) -> bool;
+    /// The clock for `Known`. The tests let it jump.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
     fn open(&mut self, method: Method, show_cursor: bool) -> Result<Self::Screen, OpenError>;
 }
 
@@ -160,7 +167,7 @@ where
                     let hardware = machine.hardware();
                     let (order, encoders) = {
                         let (mut known, card) = (lock(&known), &hardware.card);
-                        known.check(&hardware);
+                        known.check(&hardware, machine.now());
                         let order = CaptureOrder::new(capture, known.capture(card));
                         let bad = known.bad_encoders(card);
                         let encoders = EncoderSteps::new(settings.codec, settings.fallback, bad);
@@ -172,6 +179,7 @@ where
                         (order, encoders)
                     };
                     let film = Film {
+                        awake: machine.awake(),
                         machine,
                         control,
                         sink: frames,
@@ -361,6 +369,8 @@ struct Film<M> {
     known: Arc<Mutex<Known>>,
     /// The graphics card, for `known`.
     card: String,
+    /// The display is on: it was from the beginning, or there was a picture of it.
+    awake: bool,
     capture: CaptureOrder,
     encoders: EncoderSteps,
     keys: KeyframeRequests,
@@ -442,8 +452,8 @@ impl<M: Machine> Film<M> {
         let before = self.capture.method();
         let untried = self.capture.failed();
         let next = self.capture.method();
-        if next != before {
-            lock(&self.known).capture_failed(&self.card, next, reason);
+        if next != before && self.awake {
+            lock(&self.known).capture_failed(&self.card, next, reason, self.machine.now());
         }
         untried
     }
@@ -554,6 +564,7 @@ impl<M: Machine> Film<M> {
             match screen.next(wait) {
                 Ok(Seen::Picture(at)) => {
                     seen = true;
+                    self.awake = true;
                     self.recreated = false;
                     captured_at = at;
                     if self.pace.captured(Instant::now()) {
@@ -659,7 +670,12 @@ impl<M: Machine> Film<M> {
     /// The present encoder never gave a picture. Later streams do not begin with it.
     fn remember(&self, reason: &str) {
         if !self.encoders.software() {
-            lock(&self.known).encoder_failed(&self.card, self.encoders.codec(), reason);
+            lock(&self.known).encoder_failed(
+                &self.card,
+                self.encoders.codec(),
+                reason,
+                self.machine.now(),
+            );
         }
     }
 

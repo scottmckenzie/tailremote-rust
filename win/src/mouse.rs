@@ -8,11 +8,12 @@ use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+    GetLastInputInfo, INPUT, INPUT_0, INPUT_MOUSE, LASTINPUTINFO, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -49,6 +50,25 @@ unsafe extern "system" fn console_ends(_event: u32) -> BOOL {
     std::mem::forget(lift_all());
     // Not dealt with, so that Windows' own answer follows, which is the end.
     false.into()
+}
+
+/// How long ago someone last used mouse or keyboard, a viewer or `nudge` included. None when
+/// Windows does not tell.
+pub(crate) fn last_used() -> Option<Duration> {
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: the pointer is to a live local with its size filled in.
+    if !unsafe { GetLastInputInfo(&mut last) }.as_bool() {
+        return None;
+    }
+    // SAFETY: a plain call.
+    let now = unsafe { GetTickCount() };
+    // Both start again at zero after 49 days. An event that was sent has the time that its
+    // sender gave it, which can be a little ahead.
+    let ago = now.wrapping_sub(last.dwTime) as i32;
+    Some(Duration::from_millis(ago.max(0) as u64))
 }
 
 /// Counts as a movement for Windows, but the pointer stays where it is.
@@ -241,10 +261,9 @@ mod tests {
     use std::process::{Command, Stdio};
     use windows::Win32::Foundation::POINT;
     use windows::Win32::System::Console::{CTRL_C_EVENT, GenerateConsoleCtrlEvent};
-    use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::System::Threading::CREATE_NO_WINDOW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO, VIRTUAL_KEY, VK_XBUTTON1, VK_XBUTTON2,
+        GetAsyncKeyState, VIRTUAL_KEY, VK_XBUTTON1, VK_XBUTTON2,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -433,22 +452,14 @@ mod tests {
         });
         let before = (area.left, area.bottom - 1);
         wait_until(before, pointer, "place of the pointer");
-        // The clock of this has steps of up to 16 ms.
-        std::thread::sleep(Duration::from_millis(50));
-        // SAFETY: a plain call.
-        let now = unsafe { GetTickCount() };
-        std::thread::sleep(Duration::from_millis(50));
+        // Until it is clear that the movement from above is not taken for this one.
+        let ago = || last_used().expect("GetLastInputInfo");
+        wait_until(true, || ago() >= Duration::from_millis(500), "a pause");
+        let paused = Instant::now();
         nudge();
-        let seen = || {
-            let mut last = LASTINPUTINFO {
-                cbSize: size_of::<LASTINPUTINFO>() as u32,
-                dwTime: 0,
-            };
-            // SAFETY: the pointer is to a live local with its size filled in.
-            assert!(unsafe { GetLastInputInfo(&mut last) }.as_bool());
-            last.dwTime.wrapping_sub(now) < u32::MAX / 2
-        };
-        wait_until(true, seen, "Windows saw input");
+        // However slow this machine is: without new input it would be 500 ms more than that.
+        let used = || ago() < paused.elapsed() + Duration::from_millis(250);
+        wait_until(true, used, "Windows saw input");
         assert_eq!(pointer(), before);
     }
 

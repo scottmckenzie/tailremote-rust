@@ -43,6 +43,10 @@ struct Pc {
     fails: Vec<Method>,
     /// So many times WGC wants to be opened again.
     recreates: u32,
+    /// The display may have been asleep when the stream started.
+    asleep: bool,
+    /// How far the clock for `Known` has jumped.
+    later: Duration,
     /// Displays and graphics cards.
     parts: &'static str,
     refresh_rate: u32,
@@ -109,6 +113,14 @@ impl Machine for FakeMachine {
             card: "one card".into(),
             all: lock(&self.0).parts.into(),
         }
+    }
+
+    fn awake(&self) -> bool {
+        !lock(&self.0).asleep
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now() + lock(&self.0).later
     }
 
     fn open(&mut self, method: Method, show_cursor: bool) -> Result<FakeScreen, OpenError> {
@@ -422,6 +434,8 @@ impl Test {
                 blank: Vec::new(),
                 fails: Vec::new(),
                 recreates: 0,
+                asleep: false,
+                later: Duration::ZERO,
                 parts: "one display",
                 refresh_rate: 200,
                 age: Duration::ZERO,
@@ -710,19 +724,111 @@ fn a_silent_encoder_costs_a_client_one_connection_at_most() {
                 true => Encoder::Works,
                 false => Encoder::Silent,
             };
-            let needed = connections_until_a_picture(&t);
-            assert!(needed <= 2, "{codec:?}, moving {moving}: {needed}");
-            // From now on there is nothing to find out.
-            t.pc().encoders.clear();
-            let stream = t.start();
-            t.viewer.wait_for_frames(3);
-            assert_eq!(t.encoders(), [(H264, true)]);
-            assert!(!stream.stats().error.is_empty(), "why it is in software");
+            // The second round is a client that comes when all of it is just forgotten.
+            for round in 1..=2 {
+                t.pc().encoders.clear();
+                lock(&t.viewer.got).frames.clear();
+                let needed = connections_until_a_picture(&t);
+                let first = t.encoders()[0];
+                assert_eq!(first, (codec, false), "the better way, round {round}");
+                assert!(
+                    needed <= 2,
+                    "{codec:?}, moving {moving}, round {round}: {needed}"
+                );
+                // From now on there is nothing to find out.
+                t.pc().encoders.clear();
+                let stream = t.start();
+                t.viewer.wait_for_frames(3);
+                assert_eq!(t.encoders(), [(H264, true)]);
+                assert!(!stream.stats().error.is_empty(), "why it is in software");
+                drop(stream);
+                t.pc().later += Duration::from_secs(300);
+            }
         })
     });
     for run in runs {
         run.join().unwrap();
     }
+}
+
+#[test]
+fn a_failure_that_passes_does_not_decide_for_long() {
+    // The first viewer comes while another program has the encoder and WGC gives nothing.
+    let t = Test::new();
+    {
+        let mut pc = t.pc();
+        pc.blank = vec![Wgc];
+        pc.encoder = |_, software| match software {
+            true => Encoder::Works,
+            false => Encoder::WontOpen,
+        };
+    }
+    let running = t.start();
+    t.viewer.wait_for_frames(3);
+    {
+        let mut pc = t.pc();
+        (pc.blank, pc.encoder) = (Vec::new(), |_, _| Encoder::Works);
+        pc.opened.clear();
+        pc.encoders.clear();
+        pc.later = Duration::from_secs(200);
+    }
+    // Both streams have the same viewer, so its pictures do not tell them apart.
+    let stream = t.start();
+    wait_until("video", || stream.stats().frames_encoded >= 3);
+    drop(stream);
+    assert_eq!(
+        (t.encoders(), t.pc().opened.clone()),
+        (vec![(H264, true)], vec![Dxgi])
+    );
+
+    t.pc().later = Duration::from_secs(310);
+    t.pc().opened.clear();
+    t.pc().encoders.clear();
+    // The first viewer's stream goes on as it is.
+    t.viewer.wait_for_frames(20);
+    assert_eq!((t.encoders().len(), t.pc().opened.len()), (0, 0));
+    let s = running.stats();
+    assert_eq!((s.hardware, s.capture.as_str()), (false, "dxgi"));
+
+    let stream = t.start();
+    wait_until("video", || stream.stats().frames_encoded >= 3);
+    assert_eq!(
+        (t.encoders(), t.pc().opened.clone()),
+        (vec![(H264, false)], vec![Wgc])
+    );
+    assert_eq!(stream.stats().error, "");
+}
+
+#[test]
+fn a_display_that_has_to_wake_up_says_nothing_about_the_capture() {
+    let t = Test::new();
+    t.pc().asleep = true;
+    t.pc().blank = vec![Wgc];
+    let first_method = |t: &Test| {
+        t.pc().opened.clear();
+        let stream = t.start();
+        t.viewer.wait_for_frames(3);
+        drop(stream);
+        t.pc().opened[0]
+    };
+    assert_eq!(first_method(&t), Wgc);
+    // The viewer of the first stream has moved the mouse, so the display is on.
+    t.pc().asleep = false;
+    assert_eq!(first_method(&t), Wgc, "the first time was no proof");
+    assert_eq!(first_method(&t), Dxgi, "the second was");
+
+    // After a picture the display is on, whatever it was before.
+    let t = Test::new();
+    t.pc().asleep = true;
+    let stream = t.start();
+    t.viewer.wait_for_frames(3);
+    {
+        let mut pc = t.pc();
+        (pc.wont_open, pc.recreates) = (vec![Wgc], 1);
+    }
+    wait_until("the other method", || stream.stats().capture == "dxgi");
+    drop(stream);
+    assert_eq!(first_method(&t), Dxgi);
 }
 
 #[test]

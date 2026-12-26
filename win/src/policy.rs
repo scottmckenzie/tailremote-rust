@@ -206,11 +206,16 @@ pub struct Hardware {
     pub all: String,
 }
 
-/// What failed since the program started. A viewer without a picture connects anew after a few
-/// seconds and gives up after three times, and every connection is a new stream. So a stream
-/// must not lose time again with what an earlier one has found out.
+/// How long a failure is remembered.
+const REMEMBERED: Duration = Duration::from_secs(5 * 60);
+
+/// What failed a short while ago. A viewer without a picture connects anew after a few seconds
+/// and gives up after three times, and every connection is a new stream. So a stream must not
+/// lose time again with what an earlier one has found out.
 ///
-/// A different display or card can make everything work, so that clears it.
+/// But the reason may pass: another program had the encoder, or a display took long to wake up.
+/// So each failure is forgotten after a while, and the next stream tries the better way again. A
+/// different display or card can make everything work and clears it all.
 #[derive(Default)]
 pub struct Known {
     all: String,
@@ -221,50 +226,77 @@ pub struct Known {
 #[derive(Default)]
 struct Card {
     /// The way of capturing to begin with, because the other one failed.
-    capture: Option<Method>,
+    capture: Option<Failure<Method>>,
     /// Hardware encoders that have given a picture.
     good: Vec<VideoCodec>,
     /// Hardware encoders that failed and have never given one.
-    bad: Vec<VideoCodec>,
-    /// The last failure.
+    bad: Vec<Failure<VideoCodec>>,
+}
+
+struct Failure<T> {
+    what: T,
     reason: String,
+    at: Instant,
+}
+
+impl<T> Failure<T> {
+    fn new(what: T, reason: &str, at: Instant) -> Self {
+        Self {
+            what,
+            reason: reason.into(),
+            at,
+        }
+    }
+
+    fn counts(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) < REMEMBERED
+    }
 }
 
 impl Known {
-    /// Call when a stream starts.
-    pub fn check(&mut self, hardware: &Hardware) {
+    /// Call when a stream starts. What is forgotten here does not disturb the streams that run.
+    pub fn check(&mut self, hardware: &Hardware, now: Instant) {
         if self.all != hardware.all {
             self.all.clone_from(&hardware.all);
             self.cards.clear();
         }
+        for (_, card) in &mut self.cards {
+            card.capture.take_if(|f| !f.counts(now));
+            card.bad.retain(|f| f.counts(now));
+        }
     }
 
     pub fn capture(&self, card: &str) -> Option<Method> {
-        self.card(card)?.capture
+        self.card(card)?.capture.as_ref().map(|f| f.what)
     }
 
     pub fn bad_encoders(&self, card: &str) -> Vec<VideoCodec> {
-        self.card(card).map_or(Vec::new(), |c| c.bad.clone())
+        self.card(card)
+            .map_or(Vec::new(), |c| c.bad.iter().map(|f| f.what).collect())
     }
 
     /// Why something is passed over on this card. Empty when nothing is.
     pub fn reason(&self, card: &str) -> &str {
-        self.card(card)
-            .filter(|c| !c.bad.is_empty() || c.capture == Some(Method::Dxgi))
-            .map_or("", |c| &c.reason)
+        let Some(card) = self.card(card) else {
+            return "";
+        };
+        let capture = card.capture.iter().filter(|f| f.what == Method::Dxgi);
+        let capture = capture.map(|f| (f.at, &f.reason));
+        capture
+            .chain(card.bad.iter().map(|f| (f.at, &f.reason)))
+            .max_by_key(|(at, _)| *at)
+            .map_or("", |(_, reason)| reason)
     }
 
     /// `next` is the way of capturing that is tried now.
-    pub fn capture_failed(&mut self, card: &str, next: Method, reason: &str) {
-        let card = self.card_mut(card);
-        card.capture = Some(next);
-        card.reason = reason.into();
+    pub fn capture_failed(&mut self, card: &str, next: Method, reason: &str, now: Instant) {
+        self.card_mut(card).capture = Some(Failure::new(next, reason, now));
     }
 
     /// A hardware encoder gave its first picture.
     pub fn encoder_worked(&mut self, card: &str, codec: VideoCodec) {
         let card = self.card_mut(card);
-        card.bad.retain(|c| *c != codec);
+        card.bad.retain(|f| f.what != codec);
         if !card.good.contains(&codec) {
             card.good.push(codec);
         }
@@ -272,11 +304,11 @@ impl Known {
 
     /// A hardware encoder failed before it gave a picture. If it gave one in an earlier stream,
     /// something else may be using it now, which passes.
-    pub fn encoder_failed(&mut self, card: &str, codec: VideoCodec, reason: &str) {
+    pub fn encoder_failed(&mut self, card: &str, codec: VideoCodec, reason: &str, now: Instant) {
         let card = self.card_mut(card);
-        if !card.good.contains(&codec) && !card.bad.contains(&codec) {
-            card.bad.push(codec);
-            card.reason = reason.into();
+        if !card.good.contains(&codec) {
+            card.bad.retain(|f| f.what != codec);
+            card.bad.push(Failure::new(codec, reason, now));
         }
     }
 
@@ -1212,20 +1244,24 @@ mod tests {
         assert!(steps.software(), "but hardware stays out");
     }
 
-    #[test]
-    fn what_failed_is_remembered_until_the_hardware_changes() {
-        let hardware = |all: &str| Hardware {
+    fn hardware(all: &str) -> Hardware {
+        Hardware {
             card: "a".into(),
             all: all.into(),
-        };
+        }
+    }
+
+    #[test]
+    fn what_failed_is_remembered_until_the_hardware_changes() {
+        let t0 = Instant::now();
         let mut known = Known::default();
-        known.check(&hardware("one display"));
+        known.check(&hardware("one display"), t0);
         assert_eq!((known.capture("a"), known.reason("a")), (None, ""));
-        known.capture_failed("a", Method::Dxgi, "no picture");
-        known.encoder_failed("a", H265, "silent");
+        known.capture_failed("a", Method::Dxgi, "no picture", t0);
+        known.encoder_failed("a", H265, "silent", t0 + ms(1));
         known.encoder_worked("a", H264);
-        known.encoder_failed("a", H264, "busy");
-        known.check(&hardware("one display"));
+        known.encoder_failed("a", H264, "busy", t0 + ms(2));
+        known.check(&hardware("one display"), t0 + ms(3));
         assert_eq!(known.capture("a"), Some(Method::Dxgi));
         assert_eq!(known.bad_encoders("a"), [H265], "H.264 has worked");
         assert_eq!(known.reason("a"), "silent");
@@ -1235,14 +1271,43 @@ mod tests {
         // It was the only one for a viewer, was tried again, and works.
         known.encoder_worked("a", H265);
         assert_eq!(known.bad_encoders("a"), []);
-        assert_eq!(known.reason("a"), "silent", "WGC is still passed over");
-        known.capture_failed("a", Method::Wgc, "neither");
+        assert_eq!(known.reason("a"), "no picture", "WGC is still passed over");
+        known.capture_failed("a", Method::Wgc, "neither", t0 + ms(4));
         assert_eq!(known.reason("a"), "", "nothing is");
 
-        known.encoder_failed("b", H265, "silent");
-        known.check(&hardware("two displays"));
+        known.encoder_failed("b", H265, "silent", t0 + ms(5));
+        known.check(&hardware("two displays"), t0 + ms(6));
         assert_eq!(known.capture("a"), None);
         assert_eq!(known.bad_encoders("b"), []);
+    }
+
+    #[test]
+    fn each_failure_is_forgotten_after_five_minutes() {
+        let (t0, five) = (Instant::now(), Duration::from_secs(300));
+        let mut known = Known::default();
+        known.check(&hardware("one display"), t0);
+        known.encoder_worked("a", H264);
+        known.capture_failed("a", Method::Dxgi, "no picture", t0);
+        known.encoder_failed("a", H265, "silent", t0 + ms(2000));
+        known.check(&hardware("one display"), t0 + five - ms(1));
+        assert_eq!(known.capture("a"), Some(Method::Dxgi));
+        assert_eq!(known.bad_encoders("a"), [H265]);
+
+        known.check(&hardware("one display"), t0 + five);
+        assert_eq!(known.capture("a"), None);
+        assert_eq!(known.bad_encoders("a"), [H265], "it failed later");
+        // A viewer that can play nothing else tried it again, which counts from then on.
+        known.encoder_failed("a", H265, "still silent", t0 + five);
+        known.check(&hardware("one display"), t0 + five + ms(2000));
+        assert_eq!(known.bad_encoders("a"), [H265]);
+        assert_eq!(known.reason("a"), "still silent");
+        known.check(&hardware("one display"), t0 + 2 * five);
+        assert_eq!(known.bad_encoders("a"), []);
+        assert_eq!(known.reason("a"), "");
+
+        // What has worked stays.
+        known.encoder_failed("a", H264, "busy", t0 + 2 * five);
+        assert_eq!(known.bad_encoders("a"), []);
     }
 
     #[test]

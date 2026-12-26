@@ -52,6 +52,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PWSTR;
 
+/// When mouse or keyboard were used so shortly ago, the display is taken to be on. It goes to
+/// sleep after minutes without input.
+const JUST_USED: Duration = Duration::from_secs(30);
 /// How long the test for H.265 may take when the program starts.
 const H265_LIMIT: Duration = Duration::from_secs(10);
 
@@ -113,12 +116,15 @@ impl Platform for WindowsPlatform {
         sink: Arc<dyn FrameSink>,
     ) -> Result<Box<dyn VideoStream>, String> {
         let display = settings.display_id.clone();
+        // Asked here, because the stream begins with an input event of its own.
+        let awake = mouse::last_used().is_some_and(|ago| ago < JUST_USED);
         let machine = move || {
             // SAFETY: the pseudo handle of this thread is always valid. When it fails, the
             // thread has its normal priority, which only matters on a busy PC.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             Pc {
                 display,
+                awake,
                 listed: None,
             }
         };
@@ -225,6 +231,7 @@ fn wake_display() {
 
 struct Pc {
     display: String,
+    awake: bool,
     /// The displays as `hardware` found them. The first `open` follows at once and uses them.
     listed: Option<Vec<Display>>,
 }
@@ -245,6 +252,10 @@ impl Machine for Pc {
         };
         self.listed = Some(displays);
         hardware
+    }
+
+    fn awake(&self) -> bool {
+        self.awake
     }
 
     fn open(&mut self, method: Method, show_cursor: bool) -> Result<PcScreen, OpenError> {
