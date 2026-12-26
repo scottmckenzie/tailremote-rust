@@ -219,6 +219,18 @@ impl From<io::Error> for End {
     }
 }
 
+/// Why the session ends when `poll_output` returned a DTLS error.
+///
+/// When the viewer's goodbye arrives just when `str0m` has something to send, `str0m` first fails
+/// to send that. Only the next poll reports the goodbye, in one of the two ways that `drain` knows.
+/// After any other DTLS error it reports something else.
+fn end_after(rtc: &mut Rtc, error: RtcError) -> End {
+    match rtc.poll_output() {
+        Ok(Output::Event(Event::Closed)) | Err(RtcError::Sctp(_)) => End::Normal,
+        _ => error.into(),
+    }
+}
+
 /// A frame `str0m` has, whose last packet has not left yet.
 struct InFlight {
     timestamp: u32,
@@ -463,6 +475,7 @@ impl Session {
                 // Instead of `Closed`, when the viewer hangs up before the data
                 // channels are ready. `poll_output` has no other SCTP error.
                 Err(RtcError::Sctp(_)) => return Err(End::Normal),
+                Err(e @ RtcError::Dtls(_)) => return Err(end_after(&mut self.rtc, e)),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -760,6 +773,8 @@ mod tests {
     use super::*;
     use crate::patience::PATIENCE;
     use std::io::ErrorKind::*;
+    use str0m::Candidate;
+    use str0m::change::SdpOffer;
 
     #[test]
     fn only_real_socket_failures_are_fatal() {
@@ -838,5 +853,96 @@ mod tests {
         assert_eq!(backlog.load(Ordering::Relaxed), 0);
         assert!(tx.send(Ticket::new(&backlog)).is_err());
         assert_eq!(backlog.load(Ordering::Relaxed), 0);
+    }
+
+    /// A host and a viewer that have agreed to connect. There is no network between them, and time
+    /// passes as the test says.
+    fn peers(now: Instant) -> (Rtc, Rtc) {
+        let peer = |port| {
+            let mut rtc = Rtc::new(now);
+            let address = SocketAddr::from(([127, 0, 0, 1], port));
+            rtc.add_local_candidate(Candidate::host(address, "udp").unwrap());
+            rtc
+        };
+        let (mut host, mut viewer) = (peer(1), peer(2));
+        let mut change = viewer.sdp_api();
+        change.add_channel("input".into());
+        let (offer, pending) = change.apply().unwrap();
+        // Makes the host begin, both with the encryption and with the data channels.
+        let offer = offer
+            .to_sdp_string()
+            .replace("a=setup:actpass", "a=setup:passive");
+        let offer = SdpOffer::from_sdp_string(&offer).unwrap();
+        let answer = host.sdp_api().accept_offer(offer).unwrap();
+        viewer.sdp_api().accept_answer(pending, answer).unwrap();
+        (host, viewer)
+    }
+
+    /// Runs `from` at the time `now` and gives `to` what it sends, except data (23).
+    fn pass(from: &mut Rtc, to: &mut Rtc, now: Instant) {
+        from.handle_input(Input::Timeout(now)).unwrap();
+        loop {
+            match from.poll_output().unwrap() {
+                Output::Timeout(_) => return,
+                Output::Transmit(t) if t.contents[0] != 23 => {
+                    let r = Receive::new(t.proto, t.source, t.destination, &t.contents).unwrap();
+                    to.handle_input(Input::Receive(now, r)).unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Polls until there is an error or nothing left.
+    fn poll_error(rtc: &mut Rtc) -> Option<RtcError> {
+        loop {
+            match rtc.poll_output() {
+                Ok(Output::Timeout(_)) => return None,
+                Ok(_) => {}
+                Err(e) => return Some(e),
+            }
+        }
+    }
+
+    #[test]
+    fn goodbye_with_a_reply_due_while_the_channels_are_set_up_is_a_normal_end() {
+        let start = Instant::now();
+        let (mut host, mut viewer) = peers(start);
+        let mut now = start;
+        while !(host.is_connected() && viewer.is_connected()) {
+            now += Duration::from_millis(10);
+            assert!(now < start + Duration::from_secs(60), "not connected");
+            pass(&mut host, &mut viewer, now);
+            pass(&mut viewer, &mut host, now);
+        }
+        // Nobody has replied about the channels, so by then the host has to ask again.
+        now += Duration::from_secs(5);
+        viewer.close().unwrap();
+        pass(&mut viewer, &mut host, now);
+        let error = poll_error(&mut host).unwrap();
+        assert!(matches!(error, RtcError::Dtls(_)), "{error:?}");
+        assert!(matches!(end_after(&mut host, error), End::Normal));
+    }
+
+    #[test]
+    fn dtls_failure_is_reported() {
+        let start = Instant::now();
+        let (mut host, _viewer) = peers(start);
+        let mut now = start;
+        // Nobody replies, so the host gives up after a while.
+        let error = loop {
+            now += Duration::from_secs(1);
+            assert!(now < start + Duration::from_secs(600), "still trying");
+            host.handle_input(Input::Timeout(now)).unwrap();
+            if let Some(e) = poll_error(&mut host) {
+                break e;
+            }
+        };
+        assert!(matches!(error, RtcError::Dtls(_)), "{error:?}");
+        let expected = format!("WebRTC error: {error}");
+        let End::Failed(reason) = end_after(&mut host, error) else {
+            panic!("taken for a goodbye");
+        };
+        assert_eq!(reason, expected);
     }
 }

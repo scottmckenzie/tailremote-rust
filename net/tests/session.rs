@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use str0m::media::{KeyframeRequestKind, MediaTime};
+use str0m::{Output, Rtc};
 
 static VIDEO: &[u8] = include_bytes!("../testdata/fake.h264");
 
@@ -577,6 +578,42 @@ fn viewer_hanging_up_while_connecting_is_no_error() {
     assert!(wait_for(|| !session.alive()));
     assert_eq!(session.video_stats().error, "");
     assert_eq!(spy.fake.releases(), 1);
+}
+
+/// The goodbye arrives just when the host has something to send.
+#[test]
+fn viewer_hanging_up_with_a_reply_due_is_no_error() {
+    let spy = Spy::new();
+    let (session, mut viewer) = connect(spy.clone());
+    viewer.settle();
+    // Two clicks and the goodbye, all in one datagram: the host has to confirm a second click at
+    // once, so its reply is due when it reads the goodbye, however fast it is.
+    let mut datagram = vec![];
+    for down in [1, 0] {
+        let mut input = viewer.rtc.channel(viewer.input).unwrap();
+        let click = [2, 0, down, 5, 0, 6, 0, 2, 0, 0, 0];
+        assert!(input.write(true, &click).unwrap());
+        datagram.extend(encrypted(&mut viewer.rtc));
+    }
+    viewer.rtc.close().unwrap();
+    datagram.extend(encrypted(&mut viewer.rtc));
+    let host = viewer.host.unwrap();
+    viewer.socket.send_to(&datagram, host).unwrap();
+    assert!(wait_for(|| !session.alive()));
+    assert_eq!(session.video_stats().error, "");
+    assert_eq!(spy.fake.releases(), 1);
+}
+
+/// The DTLS records with data (23) and alerts (21) that `rtc` wants to send now.
+fn encrypted(rtc: &mut Rtc) -> Vec<u8> {
+    let mut all = vec![];
+    loop {
+        match rtc.poll_output().unwrap() {
+            Output::Timeout(_) => return all,
+            Output::Transmit(t) if matches!(t.contents[0], 21 | 23) => all.extend(&t.contents[..]),
+            _ => {}
+        }
+    }
 }
 
 /// A viewer timeout for the next two tests, which must see one pass. The viewer has to connect

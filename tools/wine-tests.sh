@@ -34,7 +34,7 @@ export XWIN_ARCH=${target%%-*}
 
 # At least this many tests must run in each program. An empty run must not pass. A program that is
 # not listed still runs, but nothing says how many tests it must have.
-declare -A expected=([net]=53 [routes]=33 [session]=30 [protocol]=16 [tailremote]=24 [win]=19)
+declare -A expected=([net]=55 [routes]=33 [session]=31 [protocol]=16 [tailremote]=24 [win]=19)
 # The program's own time limit, in seconds.
 limit=300
 
