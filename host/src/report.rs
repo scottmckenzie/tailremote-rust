@@ -88,7 +88,7 @@ pub fn final_line(r: &SessionReport) -> String {
         summary(&r.video, &r.delay, r.elapsed)
     );
     if !r.video.error.is_empty() {
-        line.push_str(&format!(", error: {}", r.video.error));
+        line.push_str(&format!(", last problem: {}", r.video.error));
     }
     line
 }

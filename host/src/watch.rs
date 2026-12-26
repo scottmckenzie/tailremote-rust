@@ -171,7 +171,7 @@ mod tests {
     fn error_of_an_ended_session_is_in_the_final_line() {
         let mut w = Watcher::new(secs(0.0));
         let l = w.step(secs(1.0), &[report("a", false, 10, 1.0, "encoder lost")]);
-        assert!(l[0].ends_with(", error: encoder lost"), "{}", l[0]);
+        assert!(l[0].ends_with(", last problem: encoder lost"), "{}", l[0]);
     }
 
     #[test]
@@ -186,7 +186,7 @@ mod tests {
         );
         assert_eq!(l.len(), 2);
         assert!(l[0].starts_with("session a ended"));
-        assert!(l[1].starts_with("session b ended") && l[1].ends_with("error: boom"));
+        assert!(l[1].starts_with("session b ended") && l[1].ends_with("last problem: boom"));
     }
 
     #[test]
