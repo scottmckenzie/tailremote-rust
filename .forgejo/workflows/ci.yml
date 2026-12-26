@@ -70,7 +70,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: target-test-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          key: target-test-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '*/Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
       - run: tools/ci-setup.sh test
         timeout-minutes: 10
       - name: Download crates
@@ -100,7 +100,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: target-test-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          key: target-test-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '*/Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
       # --no-fail-fast: one failing test program must not hide what the others say.
       - name: Rust tests
         run: cargo test --workspace --features net/fake --locked --no-fail-fast
@@ -305,7 +305,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: target-wine-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          key: target-wine-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '*/Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
       - name: Build the tests for Windows
         run: tools/wine-tests.sh --build-only
         timeout-minutes: 45
@@ -314,7 +314,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: target-wine-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+          key: target-wine-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '*/Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
       - name: Windows tests and self-test under Wine
         run: tools/wine-tests.sh
         timeout-minutes: 20
