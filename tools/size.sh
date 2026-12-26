@@ -10,10 +10,10 @@ target=x86_64-pc-windows-msvc
 limit=2097152
 exe=target/$target/release/tailremote.exe
 
-# Every DLL the program may import, all in Windows itself. `api-ms-win-*` names are Windows's own
-# API sets. Add a DLL only after checking that a plain Windows 10 has it.
-allowed=' advapi32 bcrypt combase crypt32 d3d11 d3dcompiler_47 dxgi gdi32 iphlpapi kernel32 mfplat
-ncrypt ntdll ole32 oleaut32 rpcrt4 user32 ws2_32 '
+# Every DLL the program may import, all in Windows itself, `api-ms-win-*` API sets included. A new
+# import fails the build on purpose: add its name here after checking that a plain Windows 10 has it.
+allowed=' api-ms-win-core-synch-l1-2-0 api-ms-win-core-winrt-l1-1-0 api-ms-win-shcore-scaling-l1-1-1
+combase d3d11 d3dcompiler_47 dxgi gdi32 kernel32 mfplat ntdll ole32 oleaut32 user32 '
 
 die() {
     echo "size: $*" >&2
@@ -49,13 +49,10 @@ dlls=$("$objdump" -p "$exe" | sed -n 's/^ *DLL Name: *//p' | tr '[:upper:]' '[:l
 bad=0
 for dll in $dlls; do
     name=${dll%.dll}
-    case "$name" in
-    api-ms-win-*) continue ;;
-    esac
     case " $(tr '\n' ' ' <<<"$allowed") " in
     *" $name "*) ;;
     *)
-        echo "size: imports $dll, which is not on the list of DLLs that Windows ships" >&2
+        echo "size: imports $dll, which is not on the list of allowed DLLs (allowed= in tools/size.sh)" >&2
         bad=1
         ;;
     esac

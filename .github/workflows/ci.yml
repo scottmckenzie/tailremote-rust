@@ -16,7 +16,17 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Who may save a cache. Pushes, manual runs and pull requests from a branch of this repository do;
+# a pull request from a fork only restores. A missing head repository counts as a fork. This is
+# our own rule. The cache servers add theirs: Forgejo's runner (v13.2.1, getWriteIsolationKey in
+# internal/app/run/runner.go) gives every `pull_request` run its own write scope, and GitHub keeps
+# a pull request's caches to its merge ref, so neither lets a pull request write what main reads.
+# The runner decides this from the event, not from this file. Only main and manual runs may upload
+# the program under the plain name; a run on another branch or a pull request gets a name that
+# cannot be taken for it (run number and pull request number only, nothing a stranger writes).
 env:
+  CACHE_SAVE: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+  PROGRAM_NAME: ${{ github.event_name == 'pull_request' && format('tailremote-windows-x64-pr-{0}', github.event.pull_request.number) || (github.ref == 'refs/heads/main' && 'tailremote-windows-x64' || format('tailremote-windows-x64-run-{0}', github.run_number)) }}
   CARGO_INCREMENTAL: '0'
   CARGO_TERM_COLOR: never
   RUST_BACKTRACE: '1'
@@ -34,6 +44,15 @@ jobs:
       - id: machine
         run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.CACHE_SAVE == 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ steps.machine.outputs.arch }}-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.CACHE_SAVE != 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -63,12 +82,22 @@ jobs:
       - id: machine
         run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.CACHE_SAVE == 'true'
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cargo/bin/cargo-fuzz
           # The version of cargo-fuzz is in tools/ci-setup.sh. Change this name with it.
+          key: fuzz-cargo-fuzz-0.13.2-${{ steps.machine.outputs.arch }}-${{ hashFiles('protocol/fuzz/Cargo.lock', 'net/fuzz/Cargo.lock') }}
+          restore-keys: fuzz-cargo-fuzz-0.13.2-${{ steps.machine.outputs.arch }}-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.CACHE_SAVE != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-fuzz
           key: fuzz-cargo-fuzz-0.13.2-${{ steps.machine.outputs.arch }}-${{ hashFiles('protocol/fuzz/Cargo.lock', 'net/fuzz/Cargo.lock') }}
           restore-keys: fuzz-cargo-fuzz-0.13.2-${{ steps.machine.outputs.arch }}-
       - run: tools/ci-setup.sh fuzz
@@ -84,6 +113,15 @@ jobs:
       - id: machine
         run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.CACHE_SAVE == 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ steps.machine.outputs.arch }}-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.CACHE_SAVE != 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -91,10 +129,16 @@ jobs:
           key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ steps.machine.outputs.arch }}-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.CACHE_SAVE == 'true'
         with:
           path: ~/.cache/cargo-xwin
           # Microsoft's headers and libraries, fetched by cargo-xwin. Its version is in
           # tools/ci-setup.sh. Change this name with it.
+          key: xwin-windows-0.25.0-${{ steps.machine.outputs.arch }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.CACHE_SAVE != 'true'
+        with:
+          path: ~/.cache/cargo-xwin
           key: xwin-windows-0.25.0-${{ steps.machine.outputs.arch }}
       - run: tools/ci-setup.sh windows
       - name: Clippy for Windows
@@ -104,7 +148,7 @@ jobs:
       - name: Upload the program
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tailremote-windows-x64
+          name: ${{ env.PROGRAM_NAME }}
           path: target/x86_64-pc-windows-msvc/release/tailremote.exe
           if-no-files-found: error
           retention-days: 30
@@ -119,6 +163,15 @@ jobs:
       - id: machine
         run: echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.CACHE_SAVE == 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ steps.machine.outputs.arch }}-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.CACHE_SAVE != 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -126,6 +179,12 @@ jobs:
           key: cargo-${{ steps.machine.outputs.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-${{ steps.machine.outputs.arch }}-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.CACHE_SAVE == 'true'
+        with:
+          path: ~/.cache/cargo-xwin
+          key: xwin-wine-0.25.0-${{ steps.machine.outputs.arch }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.CACHE_SAVE != 'true'
         with:
           path: ~/.cache/cargo-xwin
           key: xwin-wine-0.25.0-${{ steps.machine.outputs.arch }}
