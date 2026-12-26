@@ -1,0 +1,131 @@
+# GitHub reads only .github/workflows, and Forgejo reads only the first of .forgejo/workflows,
+# .gitea/workflows and .github/workflows that exists. So this file is for GitHub alone, the one
+# place with a real Windows machine; everything else runs on Forgejo (.forgejo/workflows/ci.yml).
+name: windows
+
+on:
+  push:
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch replaces the run that is still going.
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: '1'
+
+# Caches are saved right after the step that made them, before any step that can fail, because a
+# failed job saves nothing at its end. No restore-keys for target/: it is named by what it holds.
+# Every long step has its own time limit. The later steps run even when an earlier one failed
+# (not when the run was cancelled), so that one log shows everything that is wrong.
+jobs:
+  test:
+    # Never windows-latest: the image must not change under us. Its tools are listed at
+    # https://github.com/actions/runner-images (20261213: Windows Server 2025 build 26100,
+    # Visual Studio 2022, rustup, Node 22, Git Bash).
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The image lacks Media Foundation, and our programs import its DLLs: without it neither
+      # tailremote.exe nor the tests of `win` start.
+      - name: Install Media Foundation
+        shell: powershell
+        timeout-minutes: 15
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [System.Environment]::OSVersion.VersionString
+          $result = Install-WindowsFeature Server-Media-Foundation
+          $result | Format-List Success, RestartNeeded, ExitCode, FeatureResult
+          $dll = Join-Path $env:SystemRoot 'System32\mfplat.dll'
+          if (-not (Test-Path -LiteralPath $dll)) {
+            if ($result.RestartNeeded -ne 'No') {
+              Write-Host "::error::mfplat.dll is missing and Windows wants a restart ($($result.RestartNeeded)) after installing Media Foundation. A restart is not possible in this job."
+            } elseif (-not $result.Success) {
+              Write-Host "::error::Installing Media Foundation failed (exit code $($result.ExitCode))."
+            } else {
+              Write-Host "::error::mfplat.dll is missing although the feature was installed."
+            }
+            exit 1
+          }
+          if ($result.RestartNeeded -ne 'No') {
+            Write-Host "::warning::Windows wants a restart after installing Media Foundation ($($result.RestartNeeded)), but mfplat.dll is there."
+          }
+          Write-Host "mfplat.dll found: $dll"
+      - name: Restore cargo registry
+        id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-windows-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-windows-
+      - name: Restore build of the tests
+        id: target
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: target-windows-${{ hashFiles('Cargo.lock', 'Cargo.toml', '*/Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+      # rustup 1.28 and later install no toolchain by themselves. This one comes from
+      # rust-toolchain.toml, with its components.
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install --profile minimal
+          rustup show active-toolchain
+          cargo --version
+        timeout-minutes: 15
+      - name: Download crates
+        run: cargo fetch --locked
+        timeout-minutes: 10
+      - name: Save cargo registry
+        if: steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-windows-${{ hashFiles('Cargo.lock') }}
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --features net/fake --locked -- -D warnings
+        timeout-minutes: 30
+      # Without net/test-crypto: the tests use wincrypto, the crypto of the shipped program.
+      - name: Build the tests
+        id: build
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --features net/fake --locked --profile quick --no-run
+        timeout-minutes: 40
+      - name: Save build of the tests
+        if: ${{ steps.build.outcome == 'success' && steps.target.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: target-windows-${{ hashFiles('Cargo.lock', 'Cargo.toml', '*/Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
+      # The script builds the tests again (nothing to do now), then the program as it ships.
+      - name: Tests and self-test
+        if: ${{ !cancelled() }}
+        run: tools/windows-tests.sh
+        timeout-minutes: 30
+      - name: Keep the self-test report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: selftest-report
+          path: |
+            selftest-report.txt
+            selftest-output.txt
+          if-no-files-found: warn
+          retention-days: 30

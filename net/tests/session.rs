@@ -765,6 +765,52 @@ fn goes_on_by_itself_after_a_full_socket() {
     );
 }
 
+/// Windows reports "connection reset" on a later receive for every packet that a closed port
+/// refused. On Linux nothing is reported, so there this only shows that a gap does no harm.
+#[test]
+fn a_closed_viewer_port_does_not_end_it() {
+    let manual = Arc::new(Manual::default());
+    let (session, mut viewer, sink) = connect_manual(&manual);
+    let address = viewer.socket.local_addr().unwrap();
+    // The old socket is dropped here, so its port is closed until it is bound again.
+    viewer.socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let data = picture(5000);
+    for _ in 0..10 {
+        sink.frame(frame(VideoCodec::H264, data.clone(), Instant::now()));
+        assert!(wait_for(|| sink.backlog() == 0), "the session stalled");
+    }
+    // Lets the refusals reach the session's socket and be read.
+    std::thread::sleep(100 * MS);
+    viewer.socket = UdpSocket::bind(address).unwrap();
+    let seen = viewer.frames.len();
+    let last = picture(4321);
+    sink.frame(frame(VideoCodec::H264, last.clone(), Instant::now()));
+    assert!(
+        viewer.run_until(PATIENCE, |v| v.frames[seen..]
+            .iter()
+            .any(|f| f.data[..] == last[..])),
+        "no frame after the port came back"
+    );
+    assert!(session.alive());
+    assert_eq!(session.video_stats().error, "");
+}
+
+/// The viewer reads nothing while the session sends a lot. Whether the send buffer really fills
+/// depends on the system: loopback on Windows may never say "full". Either way the session must
+/// keep sending and stay up. What the viewer loses to its own full buffer is its business.
+#[test]
+fn a_flood_to_a_silent_viewer_does_not_stall_it() {
+    let manual = Arc::new(Manual::default());
+    let (session, mut viewer, sink) = connect_manual(&manual);
+    for _ in 0..10 {
+        sink.frame(frame(VideoCodec::H264, picture(200_000), Instant::now()));
+        assert!(wait_for(|| sink.backlog() == 0), "the session stalled");
+    }
+    assert!(session.alive());
+    assert_eq!(session.video_stats().error, "");
+    assert!(viewer.run_until(PATIENCE, |v| !v.frames.is_empty()));
+}
+
 #[test]
 fn frames_without_packets_leave_the_backlog() {
     let manual = Arc::new(Manual::default());

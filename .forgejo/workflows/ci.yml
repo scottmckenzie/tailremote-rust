@@ -1,3 +1,7 @@
+# Forgejo reads only the first of .forgejo/workflows, .gitea/workflows and .github/workflows that
+# exists, and GitHub only .github/workflows. So each server sees its own files: this one is for
+# Forgejo, and the tests on real Windows (.github/workflows/windows.yml) never wait here for a
+# Windows machine that Forgejo does not have.
 name: ci
 
 on:

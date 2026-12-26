@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Usage: tools/windows-tests.sh
+# Runs on Windows, in Git Bash: builds every test of the workspace and runs them natively, then
+# runs the program's self-test. Unlike tools/wine-tests.sh this uses the crypto of the shipped
+# program (wincrypto, no net/test-crypto), which Wine cannot do. A machine with no graphics card
+# has no hardware encoder, so the self-test must end by itself with exit code 1 and a complete
+# report. Whether capture works there is left to the report. Writes selftest-output.txt and
+# selftest-report.txt to the repository root, for a job to keep.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.cargo/bin:$PATH"
+
+# shellcheck source=tools/test-checks.sh
+. tools/test-checks.sh
+# A test program's own time limit, in seconds. Only a hang guard; the tests need far less.
+limit=600
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+failed=0
+
+rustc --version --verbose
+cargo --version
+host=$(rustc -vV | sed -n 's/^host: //p')
+[ "$host" = x86_64-pc-windows-msvc ] || {
+    echo "windows-tests: this is for x86_64-pc-windows-msvc, the host is '$host'" >&2
+    exit 1
+}
+
+# The native target is the host, so no --target: then the build scripts and the program are built
+# once, with the flags of .cargo/config.toml (C runtime linked in).
+cargo test --workspace --locked --features net/fake --profile quick --no-run 2>&1 |
+    tee "$work/build.txt"
+mapfile -t programs < <(tr -d '\r' <"$work/build.txt" | sed -n 's/^ *Executable .* (\(.*\))$/\1/p')
+[ "${#programs[@]}" -gt 0 ] || {
+    echo "windows-tests: the build made no test programs" >&2
+    exit 1
+}
+echo "windows-tests: built ${#programs[@]} test programs"
+
+# Runs one program. What it prints goes to the output file. Sets `seconds` and `code`.
+run_program() { # output file, time limit, program, arguments...
+    local out=$1 secs=$2 program=$3 began ms
+    shift 3
+    began=$(date +%s%N)
+    code=0
+    # -k: a program that ignores the first signal is killed ten seconds later.
+    timeout -k 10 "$secs" "$program" "$@" >"$out" 2>&1 || code=$?
+    ms=$((($(date +%s%N) - began) / 1000000))
+    seconds=$((ms / 1000)).$((ms % 1000 / 100))
+}
+
+show() { # output file: what the program printed, as far as it helps
+    echo "---- output (last 300 lines) ----"
+    tail -n 300 "$1"
+    echo "---- end ----"
+}
+
+# One program after the other, so that a crash or a hang in one does not hide the rest.
+for exe in "${programs[@]}"; do
+    exe=${exe//\\//}
+    name=$(basename "$exe" .exe)
+    name=${name%-*}
+    out=$work/$name.txt
+    run_program "$out" "$limit" "$exe"
+    check_program "$name" "$out" "$code" "$seconds" "$limit" || {
+        failed=1
+        show "$out"
+    }
+done
+check_all_found || failed=1
+echo "$total tests passed in all"
+
+# The self-test. It must not leak the path of the program or the name of the user.
+exe=target/quick/tailremote.exe
+report=$(dirname "$exe")/selftest-report.txt
+rm -f "$report" selftest-report.txt selftest-output.txt
+cargo build --locked --profile quick --bin tailremote 2>&1 | tail -n 5
+run_program selftest-output.txt 120 "$exe" selftest
+
+problems=$(selftest_problems "$code" 120 selftest-output.txt "$report")
+[ ! -f "$report" ] || cp "$report" selftest-report.txt
+# The whole report, whether it passes or not: what capture and the encoder did here is the news.
+echo "---- selftest: exit code $code after $seconds s ----"
+cat selftest-output.txt
+echo "---- selftest-report.txt ----"
+cat selftest-report.txt 2>/dev/null || echo "(none)"
+echo "---- end ----"
+if [ -n "$problems" ]; then
+    echo "FAIL selftest:"
+    echo "$problems"
+    failed=1
+else
+    echo "PASS selftest: ended by itself with exit code 1 and a complete report, in $seconds s"
+fi
+
+[ "$failed" -eq 0 ] || exit 1
+echo "windows-tests: ok"
