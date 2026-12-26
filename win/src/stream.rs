@@ -386,7 +386,7 @@ impl<M: Machine> Film<M> {
     /// Captures and encodes until something about the screen has to change.
     fn film(&mut self, screen: &mut M::Screen) -> Cut {
         let mut encoder: Option<Encoding<<M::Screen as Screen>::Coder>> = None;
-        self.pace.forget();
+        self.pace.start(screen.refresh_rate());
         let mut captured_at = Instant::now();
         let mut looked = captured_at;
         // Whether the first picture has come, and when the wait for it began.
@@ -473,7 +473,7 @@ impl<M: Machine> Film<M> {
                 Ok(Seen::Picture(at)) => {
                     seen = true;
                     captured_at = at;
-                    if self.pace.captured(at) {
+                    if self.pace.captured(Instant::now()) {
                         self.control.lock().stats.frames_dropped += 1;
                     }
                 }

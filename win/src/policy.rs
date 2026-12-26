@@ -68,29 +68,27 @@ impl FrameLimiter {
         Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
     }
 
-    /// When a frame that came too early may go out after all, if no newer one came. A little
-    /// after its turn, so that the newer one is not beaten by a millisecond.
-    fn late(&self) -> Option<Instant> {
-        self.next_due.map(|due| due + self.interval / 5)
+    /// A frame went out without being asked for here. The next one is due an interval later.
+    fn restart(&mut self, now: Instant) {
+        self.next_due = Some(now + self.interval);
     }
 
-    pub fn accept(&mut self, captured_at: Instant) -> bool {
+    /// `at` is when the frame came. All calls must use the same clock.
+    pub fn accept(&mut self, at: Instant) -> bool {
         let Some(due) = self.next_due else {
-            self.next_due = Some(captured_at + self.interval);
+            self.next_due = Some(at + self.interval);
             return true;
         };
         // A tolerance of interval / 10 still drops frames on a jittering 120 Hz display.
-        if captured_at + self.interval / 5 < due {
+        if at + self.interval / 5 < due {
             return false;
         }
         // After a long gap restart the schedule instead of accepting a burst to catch up.
-        self.next_due = Some(
-            if captured_at.saturating_duration_since(due) > self.interval {
-                captured_at + self.interval
-            } else {
-                due + self.interval
-            },
-        );
+        self.next_due = Some(if at.saturating_duration_since(due) > self.interval {
+            at + self.interval
+        } else {
+            due + self.interval
+        });
         true
     }
 }
@@ -313,9 +311,16 @@ pub enum Next {
 
 /// Decides when a picture goes to the encoder. It knows only the newest one: an older one that
 /// had to wait is forgotten the moment a newer one comes, so nothing can queue here.
+///
+/// All times are when a picture arrived here, never when it was captured: every picture is a
+/// few milliseconds old by then, and not all of them the same.
 pub struct Pace {
+    fps: u32,
+    refresh_rate: u32,
     limiter: FrameLimiter,
     picture: Picture,
+    /// When the newest picture came.
+    arrived: Option<Instant>,
 }
 
 enum Picture {
@@ -323,6 +328,8 @@ enum Picture {
     Waiting {
         /// The frame rate allows a picture now. Stays true for a newer one that replaces it.
         allowed: bool,
+        /// If it does not: when this one goes out all the same, as the last of a movement.
+        alone: Instant,
     },
     Sent {
         at: Instant,
@@ -336,21 +343,43 @@ impl Pace {
 
     pub fn new(fps: u32) -> Self {
         Self {
+            fps,
+            refresh_rate: 60,
             limiter: FrameLimiter::new(fps),
             picture: Picture::None,
+            arrived: None,
         }
     }
 
     pub fn set_fps(&mut self, fps: u32) {
+        self.fps = fps;
         self.limiter.set_fps(fps);
     }
 
-    /// A new picture. True when it replaces one that the frame rate allowed but for which there
-    /// was no room: that one is lost.
-    pub fn captured(&mut self, at: Instant) -> bool {
-        let lost = matches!(self.picture, Picture::Waiting { allowed: true });
+    /// A screen was opened. The last picture is gone, because the capture it came from is.
+    pub fn start(&mut self, refresh_rate: u32) {
+        self.refresh_rate = refresh_rate.max(1);
+        self.picture = Picture::None;
+        self.arrived = None;
+    }
+
+    /// A new picture came. True when it replaces one that the frame rate allowed but for which
+    /// there was no room: that one is lost.
+    pub fn captured(&mut self, now: Instant) -> bool {
+        let lost = matches!(self.picture, Picture::Waiting { allowed: true, .. });
+        // A display that is no faster than the wanted rate needs no limit. A display of "60 Hz"
+        // really has 60.02 or 59.94, so with one, a picture would be too early now and then.
+        let allowed = lost || self.fps >= self.refresh_rate || self.limiter.accept(now);
+        // A picture is too early when others came shortly before, so the next one should follow
+        // as quickly. If it has not come after twice that time, the movement is over.
+        let gap = self
+            .arrived
+            .replace(now)
+            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last))
+            .max(FrameLimiter::interval_for(self.refresh_rate));
         self.picture = Picture::Waiting {
-            allowed: lost || self.limiter.accept(at),
+            allowed,
+            alone: now + 2 * gap,
         };
         lost
     }
@@ -360,8 +389,8 @@ impl Pace {
     pub fn next(&mut self, now: Instant, room: bool, key: bool) -> Next {
         let (due, again) = match self.picture {
             Picture::None => return Next::Wait(Duration::MAX),
-            Picture::Waiting { allowed: true } => (now, false),
-            Picture::Waiting { allowed: false } => (self.limiter.late().unwrap_or(now), false),
+            Picture::Waiting { allowed: true, .. } => (now, false),
+            Picture::Waiting { alone, .. } => (alone, false),
             Picture::Sent { at, resends } => {
                 let pause = still_interval(resends).max(self.limiter.interval);
                 (at + pause, true)
@@ -380,19 +409,13 @@ impl Pace {
     pub fn sent(&mut self, now: Instant) {
         let resends = match self.picture {
             Picture::Sent { resends, .. } => resends.saturating_add(1),
-            Picture::Waiting { allowed: false } => {
-                // It took the place of the one that is due now.
-                self.limiter.accept(now);
+            Picture::Waiting { allowed: false, .. } => {
+                self.limiter.restart(now);
                 0
             }
             _ => 0,
         };
         self.picture = Picture::Sent { at: now, resends };
-    }
-
-    /// The picture is gone, because the capture it came from is.
-    pub fn forget(&mut self) {
-        self.picture = Picture::None;
     }
 }
 
@@ -1147,6 +1170,7 @@ mod tests {
     fn a_picture_over_the_frame_rate_still_comes_when_it_is_the_last() {
         let t0 = Instant::now();
         let mut p = Pace::new(50); // 20 ms
+        p.start(200);
         p.captured(t0);
         p.sent(t0);
         // Too early, and no newer one follows.
@@ -1154,7 +1178,7 @@ mod tests {
         let Next::Wait(wait) = p.next(t0 + ms(5), true, false) else {
             panic!("over the frame rate");
         };
-        assert!(wait >= ms(1) && wait <= ms(19), "{wait:?}");
+        assert_eq!(wait, ms(10), "two pictures of the display");
         assert_eq!(
             p.next(t0 + ms(24), true, false),
             Next::Submit { again: false }
@@ -1181,6 +1205,7 @@ mod tests {
     fn a_faster_display_is_thinned_out_evenly() {
         let t0 = Instant::now();
         let mut p = Pace::new(60);
+        p.start(240);
         let mut sent = Vec::new();
         for i in 0..240u64 {
             let now = t0 + Duration::from_nanos(i * 1_000_000_000 / 240);
@@ -1192,6 +1217,118 @@ mod tests {
         }
         assert_eq!(sent.len(), 60);
         assert!(sent.windows(2).all(|w| w[1] - w[0] == 4), "{sent:?}");
+    }
+
+    /// How a display's pictures got through `Pace` when there was always room.
+    #[derive(Debug)]
+    struct Paced {
+        /// Pictures sent in a second.
+        rate: f64,
+        /// From the arrival of a picture to its sending.
+        mean: Duration,
+        worst: Duration,
+        /// How long the very last picture waited.
+        last: Duration,
+    }
+
+    /// `hz` is what the display really does, which is never quite the number it goes by. `age`
+    /// says how old picture `i` is when it arrives. After `count` pictures the screen stands
+    /// still.
+    fn paced(fps: u32, hz: f64, count: u32, age: impl Fn(u32) -> Duration) -> Paced {
+        let t0 = Instant::now();
+        let mut p = Pace::new(fps);
+        p.start(hz as u32);
+        let arrival = |i: u32| t0 + Duration::from_secs_f64(f64::from(i) / hz) + age(i);
+        let (mut waits, mut last) = (Vec::new(), None);
+        for i in 0..count {
+            let arrived = arrival(i);
+            let next = if i + 1 < count {
+                arrival(i + 1)
+            } else {
+                arrived + ms(1000)
+            };
+            p.captured(arrived);
+            let mut now = arrived;
+            // As the loop of a stream does it: it looks again when the wait is over.
+            while now < next {
+                match p.next(now, true, false) {
+                    Next::Wait(wait) => now += wait.min(ms(1000)),
+                    Next::Submit { again: true } => break,
+                    Next::Submit { again: false } => {
+                        p.sent(now);
+                        waits.push(now - arrived);
+                        last = (i + 1 == count).then_some(now - arrived);
+                    }
+                }
+            }
+        }
+        Paced {
+            rate: waits.len() as f64 / f64::from(count) * hz,
+            mean: waits.iter().sum::<Duration>() / waits.len() as u32,
+            worst: waits
+                .iter()
+                .rev()
+                .skip(1)
+                .max()
+                .copied()
+                .unwrap_or_default(),
+            last: last.expect("the last picture was never sent"),
+        }
+    }
+
+    /// Requested rate and true rate of the display.
+    const RATES: [(u32, f64); 9] = [
+        (60, 59.94),
+        (60, 60.02),
+        (60, 60.05),
+        (60, 64.0),
+        (120, 120.05),
+        (60, 144.0),
+        (120, 144.0),
+        (30, 60.02),
+        (30, 144.0),
+    ];
+
+    #[test]
+    fn no_picture_waits_for_a_newer_one_that_is_about_to_come() {
+        let mut bad = Vec::new();
+        for (fps, hz) in RATES {
+            for age in [0, 3, 8] {
+                let p = paced(fps, hz, (hz * 120.0) as u32, |_| ms(age));
+                let wanted = f64::from(fps).min(hz);
+                if p.mean > ms(1) / 10 || p.worst > ms(1) || p.rate < wanted * 0.99 {
+                    bad.push(format!("{fps} fps on {hz} Hz, age {age} ms: {p:?}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn pictures_that_arrive_unevenly_do_not_wait_either() {
+        // Between 0 and 8 ms old, in no order.
+        let age = |i: u32| Duration::from_micros(u64::from(i.wrapping_mul(2_654_435_761) >> 19));
+        let mut bad = Vec::new();
+        for (fps, hz) in RATES {
+            let p = paced(fps, hz, (hz * 120.0) as u32, age);
+            let wanted = f64::from(fps).min(hz);
+            if p.mean > ms(1) / 2 || p.rate < wanted * 0.9 || p.rate > wanted * 1.05 {
+                bad.push(format!("{fps} fps on {hz} Hz: {p:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn the_last_change_always_comes_and_soon() {
+        for (fps, hz) in RATES {
+            // More than one round of every pattern in which pictures are left out.
+            for count in 100..160 {
+                let p = paced(fps, hz, count, |_| ms(3));
+                let limit = Duration::from_secs_f64(2.1 / hz);
+                assert!(p.last <= limit, "{fps} fps on {hz} Hz, {count}: {p:?}");
+            }
+        }
     }
 
     #[test]
@@ -1240,7 +1377,7 @@ mod tests {
         // The caller asks for a keyframe because the encoder is new.
         assert_eq!(p.next(t0 + ms(1), true, true), Next::Submit { again: true });
         // After a new start of the capture its old picture is gone.
-        p.forget();
+        p.start(100);
         assert!(matches!(p.next(t0 + ms(1), true, true), Next::Wait(_)));
     }
 
