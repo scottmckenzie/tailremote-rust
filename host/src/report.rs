@@ -1,4 +1,5 @@
 //! The one-line summaries, on the console and in the report file.
+use crate::console;
 use net::{DelayReport, Percentiles, SessionReport};
 use protocol::media::VideoStats;
 use std::fs::{File, OpenOptions};
@@ -138,9 +139,9 @@ impl ReportFile {
         if let Some(file) = &mut self.file
             && let Err(e) = writeln!(file, "{line}").and_then(|()| file.flush())
         {
-            eprintln!(
+            console::warn(format!(
                 "Warning: cannot write the report file ({e}); the report goes to this window only."
-            );
+            ));
             self.file = None;
         }
         line
@@ -175,9 +176,9 @@ impl<W: Write> Tee<W> {
         if let Some(file) = &mut self.file
             && let Err(e) = step(file)
         {
-            eprintln!(
+            console::warn(format!(
                 "Warning: cannot write the report file ({e}); the report goes to this window only."
-            );
+            ));
             self.file = None;
         }
     }
@@ -204,7 +205,9 @@ pub fn beside_program(name: &str) -> Option<PathBuf> {
 }
 
 fn warn(what: &str, e: &std::io::Error) {
-    eprintln!("Warning: cannot open {what} ({e}); the report goes to this window only.");
+    console::warn(format!(
+        "Warning: cannot open {what} ({e}); the report goes to this window only."
+    ));
 }
 
 #[cfg(test)]

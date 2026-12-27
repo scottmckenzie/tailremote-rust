@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod console;
 mod report;
 mod watch;
 
@@ -114,11 +115,20 @@ fn local_ipv4() -> Vec<Ipv4Addr> {
 fn main() -> ExitCode {
     #[cfg(windows)]
     win::init();
+    let _finish = console::Finish;
+    // The usual message would wait for the console, and the thread that crashed with it.
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        console::warn(format!(
+            "thread \"{}\" {info}",
+            thread.name().unwrap_or("-")
+        ));
+    }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match parse_args(&args) {
         Err(message) => {
-            eprintln!("{message}\n\n{USAGE}");
+            console::warn(format!("{message}\n\n{USAGE}"));
             ExitCode::from(2)
         }
         Ok(Command::Run {
@@ -131,32 +141,41 @@ fn main() -> ExitCode {
     }
 }
 
+/// Also ends the program when a thread hangs in the graphics driver, which could block a normal exit.
+#[cfg(windows)]
+fn exit(code: u8) -> ! {
+    console::finish();
+    win::exit(code)
+}
+
 /// Shows the self-test's report and keeps it in a file beside the program.
 #[cfg(windows)]
 fn selftest() -> ExitCode {
     const FILE: &str = "selftest-report.txt";
-    let mut out = report::Tee::create(report::beside_program(FILE), std::io::stdout());
-    let passed = win::selftest::run_selftest(&mut out);
+    let mut out = report::Tee::create(report::beside_program(FILE), console::Lines::default());
+    let passed = win::selftest::run_selftest(&mut out, console::warn);
     if out.has_file() {
-        println!("The report is also in {FILE} beside the program.");
+        console::say(format!("The report is also in {FILE} beside the program."));
     }
-    // A check that did not finish has left a thread behind, which could block a normal exit.
-    win::exit(u8::from(!passed))
+    // A check that did not finish has left a thread behind.
+    exit(u8::from(!passed))
 }
 
 #[cfg(not(windows))]
 fn selftest() -> ExitCode {
-    eprintln!("selftest exists only on Windows.");
+    console::warn("selftest exists only on Windows.");
     ExitCode::FAILURE
 }
 
 #[cfg(windows)]
 fn flash() -> ExitCode {
-    println!("Black and white window for tools/click-latency.js. Click to switch, Esc to close.");
+    console::say(
+        "Black and white window for tools/click-latency.js. Click to switch, Esc to close.",
+    );
     match win::flash::run_flash() {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("flash: {message}");
+            console::warn(format!("flash: {message}"));
             ExitCode::FAILURE
         }
     }
@@ -164,7 +183,7 @@ fn flash() -> ExitCode {
 
 #[cfg(not(windows))]
 fn flash() -> ExitCode {
-    eprintln!("flash exists only on Windows.");
+    console::warn("flash exists only on Windows.");
     ExitCode::FAILURE
 }
 
@@ -174,27 +193,28 @@ fn stream(port: u16, capture: CaptureChoice, codec: Option<VideoCodec>) -> ExitC
     match (platform.no_h265(), codec) {
         (None, _) => {}
         (Some(reason), Some(_)) => {
-            eprintln!(
+            console::warn(format!(
                 "This PC cannot encode H.265, so there would be no video: {reason}\n\
                  Start tailremote without --codec h265 to use H.264."
-            );
-            win::exit(1);
+            ));
+            exit(1);
         }
         (Some(reason), None) => {
-            println!("This PC cannot encode H.265, so viewers get H.264: {reason}");
+            console::say(format!(
+                "This PC cannot encode H.265, so viewers get H.264: {reason}"
+            ));
         }
     }
     let _ = serve_and_report(Arc::new(platform), port, capture, codec);
-    // It only returns when something went wrong. A stream may have left a thread behind that
-    // hangs in the graphics driver, which could block a normal exit.
-    win::exit(1)
+    // It only returns when something went wrong. A stream may have left a thread behind.
+    exit(1)
 }
 
 #[cfg(not(windows))]
 fn stream(port: u16, capture: CaptureChoice, codec: Option<VideoCodec>) -> ExitCode {
     static VIDEO: &[u8] = include_bytes!("../../net/testdata/fake.h264");
     let platform = Arc::new(net::FakePlatform::new(VIDEO, 60));
-    println!("Not Windows: playing a test video instead of the screen.");
+    console::say("Not Windows: playing a test video instead of the screen.");
     serve_and_report(platform, port, capture, codec)
 }
 
@@ -206,43 +226,43 @@ fn serve_and_report(
 ) -> ExitCode {
     let started = Instant::now();
     if !net::can_make_certificate() {
-        eprintln!(
+        console::warn(
             "This system cannot make the certificate that encrypts the video, so no viewer could \
-             connect."
+             connect.",
         );
         return ExitCode::FAILURE;
     }
     let (auth, token) = match Auth::new() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("Cannot make a one-time token: {e}");
+            console::warn(format!("Cannot make a one-time token: {e}"));
             return ExitCode::FAILURE;
         }
     };
     let listener = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
         Ok(l) => l,
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
-            eprintln!(
+            console::warn(format!(
                 "Port {port} is already in use. Is tailremote already running? \
                  Close it, or choose another port with --port."
-            );
+            ));
             return ExitCode::FAILURE;
         }
         Err(e) => {
-            eprintln!("Cannot listen on port {port}: {e}");
+            console::warn(format!("Cannot listen on port {port}: {e}"));
             return ExitCode::FAILURE;
         }
     };
 
-    println!(
+    console::say(format!(
         "tailremote {} is listening on port {port}.",
         env!("CARGO_PKG_VERSION")
-    );
-    println!("Open one of these links in a browser:");
+    ));
+    console::say("Open one of these links in a browser:");
     for a in link_addresses(&local_ipv4()) {
-        println!("  http://{a}:{port}/?token={token}");
+        console::say(format!("  http://{a}:{port}/?token={token}"));
     }
-    println!("A link works once. Restarting tailremote gives a new one.");
+    console::say("A link works once. Restarting tailremote gives a new one.");
 
     let router = Arc::new(router(platform, auth));
     let server = {
@@ -254,14 +274,14 @@ fn serve_and_report(
         {
             Ok(h) => h,
             Err(e) => {
-                eprintln!("Cannot start the server: {e}");
+                console::warn(format!("Cannot start the server: {e}"));
                 return ExitCode::FAILURE;
             }
         }
     };
 
     let mut file = ReportFile::open(started);
-    let mut emit = |text: &str| println!("{}", file.line(text));
+    let mut emit = |text: &str| console::say(file.line(text));
     emit(&format!(
         "# tailremote {} port={port} capture={} codec={}",
         env!("CARGO_PKG_VERSION"),
@@ -277,7 +297,9 @@ fn serve_and_report(
             } else {
                 "stopped"
             };
-            eprintln!("The server {how}, so no viewer can connect. Restart tailremote.");
+            console::warn(format!(
+                "The server {how}, so no viewer can connect. Restart tailremote."
+            ));
             return ExitCode::FAILURE;
         }
         for line in watcher.step(started.elapsed(), &router.reports()) {

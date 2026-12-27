@@ -324,9 +324,10 @@ struct Watched<D> {
 static CRASHES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Collects crashes for the report. Replaces the usual message, which has a path of the PC that
-/// this program was built on.
-pub fn note_crashes() {
-    std::panic::set_hook(Box::new(|info| {
+/// this program was built on. `show`: for the case that the thread that writes the report is the
+/// one that crashed.
+pub fn note_crashes(show: fn(String)) {
+    std::panic::set_hook(Box::new(move |info| {
         let place = info.location().map_or(String::new(), |l| {
             let file = l.file().rsplit(['/', '\\']).next().unwrap_or_default();
             format!(" at {file}:{}", l.line())
@@ -335,9 +336,7 @@ pub fn note_crashes() {
         let thread = std::thread::current();
         let thread = thread.name().unwrap_or("unnamed");
         let crash = format!("thread \"{thread}\" crashed{place}: {text}");
-        // For the case that the thread that writes the report is the one that crashed. Not
-        // `eprintln`, which crashes itself when there is no console.
-        let _ = writeln!(std::io::stderr(), "{crash}");
+        show(crash.clone());
         CRASHES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

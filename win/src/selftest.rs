@@ -71,9 +71,9 @@ const EXTRA: usize = 4;
 
 /// Runs all checks. True when at least one capture method and one hardware encoder passed.
 ///
-/// Call it once, at the end of the program's life: it changes how crashes are shown.
-pub fn run_selftest(report: &mut dyn Write) -> bool {
-    note_crashes();
+/// Call it once, at the end of the program's life: it changes how crashes are shown, with `show`.
+pub fn run_selftest(report: &mut dyn Write, show: fn(String)) -> bool {
+    note_crashes(show);
     let mut report = Report::new(report, Windows);
     report.line(&format!(
         "tailremote {} selftest",
