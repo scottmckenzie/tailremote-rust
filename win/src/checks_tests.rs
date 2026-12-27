@@ -26,8 +26,10 @@ struct State {
     slept: Vec<Duration>,
     made: usize,
     left_behind: usize,
-    /// The driver says nothing about its devices.
-    silent: bool,
+    /// The devices of what was left behind.
+    unclosed: Vec<Device>,
+    /// The driver says nothing about these devices.
+    silent: Vec<Device>,
     /// The test is over, and everything that hangs goes on.
     over: bool,
 }
@@ -48,8 +50,18 @@ impl System for Pc {
     }
 
     fn lost(&self, device: &Device) -> Option<u32> {
-        self.hang_while(|s| s.silent);
+        self.hang_while(|s| s.silent.iter().any(|d| Arc::ptr_eq(d, device)));
         Some(device.load(Ordering::SeqCst)).filter(|reason| *reason != 0)
+    }
+
+    fn release(&self, device: &Device) {
+        // What is not closed may hold the driver's lock.
+        assert!(
+            !lock(&self.0)
+                .unclosed
+                .iter()
+                .any(|d| Arc::ptr_eq(d, device))
+        );
     }
 
     fn left_behind(&self) -> usize {
@@ -67,7 +79,8 @@ impl Pc {
             slept: Vec::new(),
             made: 0,
             left_behind: 0,
-            silent: false,
+            unclosed: Vec::new(),
+            silent: Vec::new(),
             over: false,
         })))
     }
@@ -99,6 +112,19 @@ impl Pc {
         }
     }
 
+    /// The end of a check that has passed.
+    fn end(&self, kill: Kill, device: Device) {
+        match kill {
+            Kill::Closing => self.kill(&device, HUNG),
+            Kill::AfterClosing(seconds) => self.kill_after(Duration::from_secs(seconds), device),
+            Kill::ClosingLate(seconds) => {
+                self.leave_behind(&device);
+                self.kill_after(Duration::from_secs(seconds), device);
+            }
+            _ => {}
+        }
+    }
+
     fn hang_while(&self, still: impl Fn(&State) -> bool) {
         while Some(lock(&self.0)).is_some_and(|s| still(&s) && !s.over) {
             std::thread::sleep(Duration::from_millis(1));
@@ -106,8 +132,10 @@ impl Pc {
     }
 
     /// Something that uses a device does not close.
-    fn leave_behind(&self) {
-        lock(&self.0).left_behind += 1;
+    fn leave_behind(&self, device: &Device) {
+        let state = &mut *lock(&self.0);
+        state.left_behind += 1;
+        state.unclosed.push(device.clone());
     }
 
     /// Windows stops the whole PC when this is more than five.
@@ -160,6 +188,8 @@ enum Kill {
     HangingLate(u64),
     /// Closing it does not return, and the device is lost so many seconds later.
     ClosingLate(u64),
+    /// All closes well and the check passes, and the device is lost so many seconds later.
+    AfterClosing(u64),
 }
 
 /// One check with one device. Takes a second.
@@ -190,11 +220,7 @@ fn try_one(
                 pc.kill(&device, HUNG);
                 return Err("it stopped".into());
             }
-            Kill::Closing => pc.kill(&device, HUNG),
-            Kill::ClosingLate(seconds) => {
-                pc.leave_behind();
-                pc.kill_after(Duration::from_secs(seconds), device);
-            }
+            Kill::Closing | Kill::AfterClosing(_) | Kill::ClosingLate(_) => pc.end(kill, device),
             Kill::Hanging | Kill::HangingLate(_) => {
                 match kill {
                     Kill::HangingLate(s) => pc.kill_after(Duration::from_secs(s), device),
@@ -228,10 +254,9 @@ fn without_a_loss_the_report_has_only_the_checks() {
                 let device = log.device(|| made.make())?;
                 log.encoder_opens()?;
                 assert_eq!(Arc::strong_count(&device), 2);
-                let old = Arc::downgrade(&device);
                 drop(device);
                 log.let_go();
-                assert!(old.upgrade().is_none() && !log.has_lost());
+                assert!(!log.has_lost());
             }
             Ok("well")
         });
@@ -286,17 +311,19 @@ fn the_report_of_a_pc_with_a_bad_encoder() {
             2.0s starting H265 at 60\n   \
             3.0s FAIL H265 at 60: it stopped; {HUNG_TEXT}\n   \
             3.0s SKIP H265 at 30: this encoder ended the graphics driver twice\n   \
-            3.0s starting H264 at 120\n   \
-            4.0s FAIL H264 at 120: {HUNG_TEXT}; it would have passed: well\n   \
-            4.0s waiting 60 s before the next check: the graphics driver stopped working or did \
+            3.0s waiting 3 s before the next check: the graphics driver stopped working or did \
+         not respond 2 times within a minute, and what was closed last can still make it do so\n   \
+            6.0s starting H264 at 120\n   \
+            7.0s FAIL H264 at 120: {HUNG_TEXT}; it would have passed: well\n   \
+            7.0s waiting 60 s before the next check: the graphics driver stopped working or did \
          not respond 3 times within a minute, and if that goes on, Windows stops the whole PC\n  \
-           64.0s starting H264 at 60\n  \
-           65.0s PASS H264 at 60: well\n  \
-           65.0s PASS: some\n  \
-           65.0s 3 graphics devices were lost in all. Wait a minute before you start tailremote.\n"
+           67.0s starting H264 at 60\n  \
+           68.0s PASS H264 at 60: well\n  \
+           68.0s PASS: some\n  \
+           68.0s 3 graphics devices were lost in all. Wait a minute before you start tailremote.\n"
     );
     assert_eq!(text, expected);
-    assert_eq!(pc.slept(), [60]);
+    assert_eq!(pc.slept(), [3, 60]);
 }
 
 #[test]
@@ -381,8 +408,7 @@ fn a_check_makes_no_second_device_when_that_could_be_the_fourth() {
             }
             let pc = pc.clone();
             report.check("capture", None, PATIENCE, move |log| {
-                log.device(|| pc.make())?;
-                pc.leave_behind();
+                pc.leave_behind(&log.device(|| pc.make())?);
                 log.device(|| pc.make()).map(|_| "well")
             });
         });
@@ -442,7 +468,7 @@ fn the_report_never_drops_a_device_that_was_left_behind() {
         report.check("capture", None, PATIENCE, move |log| {
             for seconds in [1, 2] {
                 let device = log.device(|| its.make())?;
-                its.leave_behind();
+                its.leave_behind(&device);
                 let _ = sender.send(Arc::downgrade(&device));
                 its.kill_after(Duration::from_secs(seconds), device);
             }
@@ -497,6 +523,111 @@ fn a_device_that_is_lost_after_its_check_counts_as_well() {
     assert_eq!(lock(&pc.0).lost.len(), 3);
 }
 
+/// The graphics card may still work on what it got last.
+#[test]
+fn a_device_that_is_lost_after_all_was_closed_well_counts_as_well() {
+    let (hard, other) = (encoder("a", H264, false), encoder("a", H265, false));
+    let (text, pc) = report(|report, pc| {
+        for name in ["1", "2"] {
+            let kill = Kill::AfterClosing(2);
+            assert!(try_one(report, pc, name, Some(&hard), kill).is_some());
+            // It may be noticed before the next check or after it.
+            let time = if name == "1" { 3 } else { 1 };
+            pc.pass(Duration::from_secs(time));
+            assert!(try_one(report, pc, "good", None, Kill::Nothing).is_some());
+        }
+        assert!(try_one(report, pc, "3", Some(&hard), Kill::Nothing).is_none());
+        // Its own encoder ends the driver, and that takes what the check before has closed.
+        let before = pc.clone();
+        report.check("4", Some(&other), PATIENCE, move |log| {
+            let device = log.device(|| before.make())?;
+            log.encoder_opens()?;
+            before.kill_after(Duration::from_secs(1), device);
+            Ok("well")
+        });
+        try_one(report, pc, "5", None, Kill::Working);
+        report.close("end");
+    });
+    for name in ["1", "2", "4"] {
+        let line = format!("  after {name}: {HUNG_TEXT}\n");
+        assert_eq!(text.matches(&line).count(), 1, "{name} in\n{text}");
+    }
+    assert!(text.contains("SKIP 3: "), "{text}");
+    let all = " 4 graphics devices were lost in all.";
+    assert!(text.contains(all), "{text}");
+    assert_eq!(lock(&pc.0).lost.len(), 4);
+}
+
+#[test]
+fn an_encoder_is_not_left_out_because_the_next_one_ends_the_driver() {
+    let (good, bad) = (encoder("a", H264, false), encoder("a", H265, false));
+    for kill in [Kill::Closing, Kill::ClosingLate(1), Kill::AfterClosing(1)] {
+        let (text, pc) = report(|report, pc| {
+            for _ in 0..3 {
+                // They are lost together.
+                let device = Device::default();
+                for (encoder, kill) in [(&good, Kill::Nothing), (&bad, kill)] {
+                    let (its, device) = (pc.clone(), device.clone());
+                    report.check("one", Some(encoder), PATIENCE, move |log| {
+                        let device = log.device(|| Ok(device))?;
+                        log.encoder_opens()?;
+                        its.pass(Duration::from_secs(1));
+                        its.end(kill, device);
+                        Ok("well")
+                    });
+                }
+                pc.pass(Duration::from_secs(60));
+            }
+            assert!(try_one(report, pc, "good", Some(&good), Kill::Nothing).is_some());
+            assert!(try_one(report, pc, "bad", Some(&bad), Kill::Nothing).is_none());
+            report.close("end");
+        });
+        assert!(text.contains("SKIP bad: "), "{kill:?}: {text}");
+        assert_eq!(lock(&pc.0).lost.len(), 2, "{kill:?}: {text}");
+    }
+}
+
+/// The other loss came while this device was still well.
+#[test]
+fn a_loss_of_another_check_before_takes_no_blame_away() {
+    let hard = encoder("a", H264, false);
+    let (text, _) = report(|report, pc| {
+        for _ in 0..2 {
+            try_one(report, pc, "one", Some(&hard), Kill::AfterClosing(4));
+            try_one(report, pc, "two", None, Kill::Working);
+            pc.pass(Duration::from_secs(60));
+        }
+        assert!(try_one(report, pc, "three", Some(&hard), Kill::Nothing).is_none());
+        report.close("end");
+    });
+    assert!(text.contains("SKIP three: "), "{text}");
+}
+
+#[test]
+fn a_closed_device_is_let_go_when_nothing_can_happen_to_it_any_more() {
+    let (sender, devices) = mpsc::channel();
+    report(|report, pc| {
+        let its = pc.clone();
+        report.check("one", None, PATIENCE, move |log| {
+            let _ = sender.send(Arc::downgrade(&log.device(|| its.make())?));
+            Ok("well")
+        });
+        let device = devices.recv().unwrap();
+        pc.pass(LATE_TIME - Duration::from_millis(1));
+        report.look_for_late_losses();
+        assert_eq!(report.watched.len(), 1);
+        pc.pass(Duration::from_millis(1));
+        report.look_for_late_losses();
+        assert!(report.watched.is_empty());
+        // On another thread, in case that the driver does not return.
+        let begin = Instant::now();
+        while device.strong_count() > 0 {
+            assert!(begin.elapsed() < PATIENCE);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+}
+
 #[test]
 fn a_late_loss_is_not_the_fault_of_an_encoder_that_was_never_opened() {
     let hard = encoder("a", H264, false);
@@ -505,7 +636,7 @@ fn a_late_loss_is_not_the_fault_of_an_encoder_that_was_never_opened() {
             let its = pc.clone();
             report.check(name, Some(&hard), PATIENCE, move |log| {
                 let device = log.device(|| its.make())?;
-                its.leave_behind();
+                its.leave_behind(&device);
                 its.kill_after(Duration::from_secs(1), device);
                 Ok("well")
             });
@@ -551,17 +682,27 @@ fn a_driver_that_does_not_answer_does_not_stop_the_report() {
     let started = Instant::now();
     let (text, _) = report(|report, pc| {
         try_one(report, pc, "hangs", None, Kill::HangingLate(1000));
-        lock(&pc.0).silent = true;
+        {
+            let state = &mut *lock(&pc.0);
+            let device = state.dying.iter().map(|(_, device)| device.clone());
+            state.silent.extend(device);
+        }
         for name in ["1", "2", "3", "4", "5", "6"] {
             report.check(name, None, PATIENCE, |_| Ok("well"));
         }
+        // It still answers for others.
+        try_one(report, pc, "late", None, Kill::AfterClosing(1));
+        pc.pass(Duration::from_secs(1));
         // It hangs when the check looks at its device.
-        let pc = pc.clone();
+        let its = pc.clone();
         report.check("7", None, Duration::from_millis(100), move |log| {
-            log.device(|| pc.make()).map(|_| "well")
+            let device = log.device(|| its.make())?;
+            lock(&its.0).silent.push(device);
+            Ok("well")
         });
         report.close("end");
     });
+    assert!(text.contains("s   after late: "), "{text}");
     assert!(text.contains("PASS 6: well"), "{text}");
     assert!(text.contains("FAIL 7: not finished"), "{text}");
     // It is waited for once for each device.
@@ -596,13 +737,14 @@ fn never_more_than_three_devices_are_lost_in_a_minute() {
                     _ => Some(encoder(card, H264, below(4) == 0)),
                 };
                 let late = below(40);
-                let kill = match below(6) {
+                let kill = match below(7) {
                     _ if below(10) >= bad => Kill::Nothing,
                     0 => Kill::Early,
                     1 => Kill::Working,
                     2 => Kill::Closing,
                     3 => Kill::Hanging,
                     4 => Kill::HangingLate(late),
+                    5 => Kill::AfterClosing(late % 5),
                     _ => Kill::ClosingLate(late),
                 };
                 try_one(report, pc, &format!("{i}"), encoder.as_ref(), kill);

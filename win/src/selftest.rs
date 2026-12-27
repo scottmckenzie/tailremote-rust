@@ -18,7 +18,7 @@ use crate::policy::{
     BARS, EncoderKind, Encoding, Method, Output, Pattern, Works, bt709, check_outputs,
     closing_line, enough_bits, filler, percentile, without_paths,
 };
-use crate::sys::{failed, left_behind, removed_reason};
+use crate::sys::{failed, left_behind, let_go_of_closed, removed_reason};
 use protocol::media::{VideoCodec, has_parameter_sets};
 use std::fmt;
 use std::io::Write;
@@ -251,6 +251,10 @@ impl System for Windows {
 
     fn lost(&self, device: &ID3D11Device) -> Option<u32> {
         removed_reason(device).map(|e| e.code().0 as u32)
+    }
+
+    fn release(&self, device: &ID3D11Device) {
+        let_go_of_closed(device);
     }
 
     fn left_behind(&self) -> usize {

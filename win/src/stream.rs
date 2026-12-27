@@ -4,8 +4,9 @@
 
 use crate::policy::{
     Blame, CaptureChoice, CaptureOrder, DEVICE_LOST, EncoderKind, EncoderSteps, FIRST_PICTURE,
-    HANG_TIME, Hardware, InFlight, KeyframeRequests, Known, Method, Next, Pace, STALL_TIME,
-    encoders_for, needs_new_encoder, no_encoder_left, should_encode, unplayable,
+    HANG_TIME, Hardware, InFlight, KeyframeRequests, Known, LATE_TIME, Method, Next, Pace,
+    STALL_TIME, Suspect, encoders_for, needs_new_encoder, no_encoder_left, should_encode,
+    unplayable,
 };
 use protocol::media::{
     EncodedFrame, FrameSink, StreamSettings, VideoCodec, VideoStats, VideoStream,
@@ -42,7 +43,7 @@ const STUCK: u32 = 20;
 const STUCK_AT_FIRST: u32 = 6;
 /// How long dropping a stream waits for the video thread. It normally needs a few milliseconds.
 const STOP_LIMIT: Duration = Duration::from_secs(1);
-/// How often to look at the device of something that was left behind.
+/// How often to look at a device that is not in use any more.
 const LOOK_BEHIND: Duration = Duration::from_millis(100);
 
 /// Opens the screen, again and again if need be. Lives on the video thread.
@@ -79,6 +80,8 @@ pub struct OpenError<D> {
 pub trait Device: Send + 'static {
     /// Whether the driver has given it up. Everything that uses it fails then.
     fn lost(&self) -> bool;
+    /// Call when everything that uses it is closed. Direct3D may keep that until then.
+    fn release(&self);
     /// The clock for `Known`, as in `Machine`.
     fn now(&self) -> Instant {
         Instant::now()
@@ -500,14 +503,18 @@ impl<M: Machine> Film<M> {
             closing.forget();
             return cut;
         }
-        // What was left behind of the encoder can still end the driver.
-        let suspect = (self.machine.left_behind() > left).then(|| Suspect {
+        let encoder_left = self.machine.left_behind() > left;
+        drop(screen);
+        let left = self.machine.left_behind() > left_before;
+        // What did not close is the likely reason. If all did, it can have been the encoder too,
+        // but only later: the device was well after its closing.
+        let suspect = (encoder_left || !left).then(|| Suspect {
             card: self.card.clone(),
             kind: self.encoders.kind(),
             blame: self.blame,
+            at_once: encoder_left,
         });
-        drop(screen);
-        let lost = closing.end(self.machine.left_behind() > left_before, suspect);
+        let lost = closing.end(left, suspect);
         match cut {
             // Tells more than that the display has changed.
             Cut::Changed if lost => Cut::Failed {
@@ -876,13 +883,6 @@ pub(crate) struct Closing<D> {
     since: Instant,
 }
 
-/// An encoder that can be the reason if the device is lost.
-pub(crate) struct Suspect {
-    pub card: String,
-    pub kind: EncoderKind,
-    pub blame: Blame,
-}
-
 impl<D: Device> Closing<D> {
     pub fn begin(known: &Arc<Mutex<Known>>, device: D) -> Self {
         let since = device.now();
@@ -894,31 +894,42 @@ impl<D: Device> Closing<D> {
         }
     }
 
-    /// Call when the device was lost and that is counted already.
-    fn forget(self) {
+    /// Call when the device was lost and that is counted already, or when it is well.
+    fn forget(&self) {
         lock(&self.known).closed(self.since, None);
     }
 
     /// Call when everything is closed. `left`: something took too long and was left behind. True if
-    /// the device is lost by now. If not, but something was left behind, a thread goes on looking
-    /// at it for `HANG_TIME`, because nobody else may have the device any more.
+    /// the device is lost by now. If not, a thread goes on looking at it, because nobody else may
+    /// have the device any more: for `HANG_TIME` if something was left behind, which counts as lost
+    /// so long, otherwise for `LATE_TIME`. A viewer that comes back does not wait for that.
     pub fn end(self, left: bool, suspect: Option<Suspect>) -> bool {
-        if self.has_lost(suspect.as_ref()) {
+        if !left {
+            self.device.release();
+        }
+        if self.device.lost() {
+            self.count_loss(suspect.filter(|s| s.at_once));
             return true;
         }
         if !left {
             lock(&self.known).closed(self.since, None);
-            return false;
         }
-        let until = self.device.now() + HANG_TIME;
-        // If there can be no thread, the device counts as lost for a minute.
+        let until = self.device.now() + if left { HANG_TIME } else { LATE_TIME };
+        // If there can be no thread, what was left behind counts as lost for a minute.
         let _ = std::thread::Builder::new()
-            .name("left-behind".into())
+            .name("after-closing".into())
             .spawn(move || {
-                while !self.has_lost(suspect.as_ref()) {
-                    if self.device.now() >= until {
-                        lock(&self.known).closed(self.since, None);
-                        break;
+                let mut well = self.since;
+                loop {
+                    let now = self.device.now();
+                    match (self.device.lost(), left) {
+                        (true, true) => return self.count_loss(suspect),
+                        (true, false) => {
+                            return lock(&self.known).lost_late(suspect, well, now);
+                        }
+                        (false, true) if now >= until => return self.forget(),
+                        (false, false) if now >= until => return,
+                        (false, _) => well = now,
                     }
                     std::thread::sleep(LOOK_BEHIND);
                 }
@@ -926,17 +937,13 @@ impl<D: Device> Closing<D> {
         false
     }
 
-    fn has_lost(&self, suspect: Option<&Suspect>) -> bool {
-        if !self.device.lost() {
-            return false;
-        }
+    fn count_loss(&self, suspect: Option<Suspect>) {
         let now = self.device.now();
         let mut known = lock(&self.known);
         known.closed(self.since, Some(now));
-        if let Some(Suspect { card, kind, blame }) = suspect {
-            known.blame(card, *kind, *blame, now);
+        if let Some(s) = suspect {
+            known.blame(&s.card, s.kind, s.blame, now);
         }
-        true
     }
 }
 

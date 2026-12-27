@@ -26,12 +26,11 @@ use crate::display::{Display, create_device, displays, place};
 use crate::encode::{Encoder, EncoderConfig};
 use crate::mouse::{self, Mouse};
 use crate::policy::{
-    Blame, CaptureChoice, DEVICE_LOST, EncoderKind, Hardware, Known, Method, Rect, offered_codecs,
+    Blame, CaptureChoice, DEVICE_LOST, EncoderKind, Hardware, Known, Method, Rect, Suspect,
+    offered_codecs,
 };
-use crate::stream::{
-    self, Closing, Coder, Device, Machine, OpenError, Screen, Seen, Setup, Suspect,
-};
-use crate::sys::{finish_within, left_behind, removed_reason, wide};
+use crate::stream::{self, Closing, Coder, Device, Machine, OpenError, Screen, Seen, Setup};
+use crate::sys::{finish_within, left_behind, let_go_of_closed, removed_reason, wide};
 use protocol::media::{
     DisplayInfo, EncodedFrame, FrameSink, InputSink, Platform, StreamSettings, VideoCodec,
     VideoStream,
@@ -177,6 +176,7 @@ fn try_h265(known: &Arc<Mutex<Known>>) -> Result<(), String> {
                         software: false,
                     },
                     blame: Blame::Maybe(begun),
+                    at_once: true,
                 };
                 match closing.end(left_behind() > left_before, Some(suspect)) {
                     true => Err(DEVICE_LOST.into()),
@@ -354,6 +354,10 @@ fn open_on(
 impl Device for ID3D11Device {
     fn lost(&self) -> bool {
         removed_reason(self).is_some()
+    }
+
+    fn release(&self) {
+        let_go_of_closed(self);
     }
 }
 

@@ -3,10 +3,11 @@
 // so it tests on Linux with a made-up PC.
 //
 // Threads: the caller's thread only writes the report. Every check runs on a thread of its own
-// and is left behind when it passes its limit. Whether a device that was left behind is lost is
-// asked on a helper thread, because the driver may not answer at all.
+// and is left behind when it passes its limit. Whether a device is lost after its check is asked
+// on a helper thread, because the driver may not answer at all.
 
-use crate::policy::{EncoderKind, Known, without_paths};
+use crate::policy::{EncoderKind, Known, LATE_TIME, MOST_LOST, without_paths};
+use std::cmp::Reverse;
 use std::fmt::Display as Text;
 use std::io::Write;
 use std::mem::ManuallyDrop;
@@ -29,6 +30,8 @@ pub trait System: Clone + Send + 'static {
     fn sleep(&self, time: Duration);
     /// The reason if the driver has given this device up.
     fn lost(&self, device: &Self::Device) -> Option<u32>;
+    /// Call when everything that uses the device is closed.
+    fn release(&self, device: &Self::Device);
     /// How many times so far closing something on this thread took so long that it was left behind.
     fn left_behind(&self) -> usize;
 }
@@ -56,6 +59,10 @@ enum Next {
 /// - A check makes no device after it has lost one, and it has failed.
 /// - What was left behind can still lose its device: a check that did not end, or something that
 ///   did not close. It counts like a loss at once, and once more if the device is lost later.
+/// - What has closed well can still lose its device within `LATE_TIME`, and that counts too. One
+///   crash of the driver may take the device of the next check as well. Both count then, because
+///   nobody looks often enough to tell that from two crashes, but only the next one's encoder gets
+///   the blame. Where the third loss could come from there, the next check waits until it cannot.
 /// - An encoder that has ended the driver twice is left out from then on, on every display of that
 ///   card. What is lost before the encoder is opened is not its fault.
 #[derive(Default)]
@@ -67,24 +74,32 @@ struct Losses {
 }
 
 impl Losses {
-    fn next(&self, encoder: Option<&CardEncoder>, now: Instant) -> Next {
+    /// `closed`: until when to look at each device that has closed well.
+    fn next(&self, encoder: Option<&CardEncoder>, closed: &[Instant], now: Instant) -> Next {
         let times = self.by.iter().filter(|by| Some(*by) == encoder).count();
         if times >= MOST_BY_ONE {
             return Next::Skip;
         }
-        self.known
-            .too_many_lost(now)
-            .map_or(Next::Start, |(times, left)| {
-                Next::Wait(
-                    left,
-                    format!(
-                        "waiting {} s before the next check: the graphics driver stopped working \
-                         or did not respond {times} times within a minute, and if that goes on, \
-                         Windows stops the whole PC",
-                        left.as_secs_f64().ceil()
-                    ),
-                )
-            })
+        let wait = |time: Duration, times, why| {
+            let text = format!(
+                "waiting {} s before the next check: the graphics driver stopped working or did \
+                 not respond {times} times within a minute, and {why}",
+                time.as_secs_f64().ceil()
+            );
+            Next::Wait(time, text)
+        };
+        if let Some((times, left)) = self.known.too_many_lost(now) {
+            let why = "if that goes on, Windows stops the whole PC";
+            return wait(left, times, why);
+        }
+        let times = self.known.lost_lately(now);
+        match closed.iter().max() {
+            Some(until) if times > 0 && times + closed.len() >= MOST_LOST => {
+                let why = "what was closed last can still make it do so";
+                wait(until.saturating_duration_since(now), times, why)
+            }
+            _ => Next::Start,
+        }
     }
 
     fn lost(&mut self, by: Option<CardEncoder>, now: Instant) {
@@ -145,7 +160,7 @@ fn judged<T: Text>(result: Result<T, String>, lost: Option<u32>) -> Result<T, St
 /// The graphics devices of one check.
 struct Devices<D> {
     current: Option<Held<D>>,
-    /// They are not lost, but something that has them was left behind.
+    /// They are not lost yet, but can still be, see `Losses`.
     left: Vec<Held<D>>,
     /// Why one was lost.
     lost: Option<u32>,
@@ -159,6 +174,15 @@ struct Held<D> {
     left_behind: usize,
     /// An encoder was opened with it.
     encoder: bool,
+    /// Nothing uses it any more.
+    closed: Option<Closed>,
+}
+
+struct Closed {
+    /// How long to look whether it is lost.
+    until: Instant,
+    /// `Losses::total` when it was well.
+    losses: usize,
 }
 
 /// A running check's way to the report and to a graphics device.
@@ -200,6 +224,7 @@ impl<T, S: System> Log<T, S> {
             device: device.clone(),
             left_behind,
             encoder: false,
+            closed: None,
         });
         Ok(device)
     }
@@ -216,7 +241,9 @@ impl<T, S: System> Log<T, S> {
     /// Call right before the check's encoder is opened. What is lost from then on can be its fault.
     /// An error when the device is lost already or the check was left behind.
     pub fn encoder_opens(&self) -> Result<(), String> {
-        let lost = self.held().and_then(|device| self.system.lost(&device));
+        let lost = self
+            .held()
+            .and_then(|(device, _)| self.system.lost(&device));
         match &mut lock(&self.devices).current {
             Some(held) if lost.is_none() => held.encoder = true,
             _ => return Err("the encoder was not opened".into()),
@@ -224,9 +251,10 @@ impl<T, S: System> Log<T, S> {
         Ok(())
     }
 
-    fn held(&self) -> Option<S::Device> {
+    fn held(&self) -> Option<(S::Device, usize)> {
         let devices = lock(&self.devices);
-        devices.current.as_ref().map(|held| held.device.clone())
+        let held = devices.current.as_ref()?;
+        Some((held.device.clone(), held.left_behind))
     }
 
     /// Whether this check has lost its device. Call `let_go` first.
@@ -237,28 +265,40 @@ impl<T, S: System> Log<T, S> {
     /// Call when everything that uses the device is closed. Closing can end the driver as well, so
     /// this is where the device is looked at.
     pub fn let_go(&self) {
-        let Some(device) = self.held() else { return };
+        let Some((device, left_before)) = self.held() else {
+            return;
+        };
         // Nothing is locked here, nor when the device is dropped: the driver may not return, and
         // then the report must go on.
+        let left_behind = self.system.left_behind() > left_before;
+        if !left_behind {
+            self.system.release(&device);
+        }
         let reason = self.system.lost(&device);
-        let left_behind = self.system.left_behind();
         let now = self.system.now();
         let mut devices = lock(&self.devices);
         // If there is none, the check was left behind meanwhile, and the report has the device.
-        let Some(held) = devices.current.take() else {
+        let Some(mut held) = devices.current.take() else {
             return;
         };
+        let mut losses = lock(&self.losses);
         if let Some(reason) = reason {
             devices.lost.get_or_insert(reason);
-            let by = self.encoder.clone().filter(|_| held.encoder);
-            lock(&self.losses).lost(by, now);
-        } else if left_behind > held.left_behind {
-            lock(&self.losses).may_be_lost(now);
-            devices.left.push(held);
+            losses.lost(self.encoder.clone().filter(|_| held.encoder), now);
+            drop(losses);
+            drop(devices);
+            drop(held);
             return;
         }
-        drop(devices);
-        drop(held);
+        if left_behind {
+            losses.may_be_lost(now);
+        } else {
+            held.closed = Some(Closed {
+                until: now + LATE_TIME,
+                losses: losses.total,
+            });
+        }
+        devices.left.push(held);
     }
 }
 
@@ -267,13 +307,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A device that something left behind still uses.
+/// A device that can still be lost although its check is over.
 struct Watched<D> {
     /// The check.
     name: String,
     encoder: Option<CardEncoder>,
-    /// Never dropped, because the driver may not return from that.
+    /// Never dropped on the report's thread, because the driver may not return from that, and not
+    /// at all if something left behind still uses it.
     device: ManuallyDrop<D>,
+    closed: Option<Closed>,
     /// The driver was asked and has not answered yet.
     asked: Option<mpsc::Receiver<Option<u32>>>,
 }
@@ -309,6 +351,13 @@ pub struct Report<'a, S: System> {
     started: Instant,
     losses: Arc<Mutex<Losses>>,
     watched: Vec<Watched<S::Device>>,
+    /// Asks the driver about them. None when it has none yet or has not answered.
+    asker: Option<mpsc::Sender<Question<S::Device>>>,
+}
+
+struct Question<D> {
+    device: D,
+    answer: mpsc::Sender<Option<u32>>,
 }
 
 impl<'a, S: System> Report<'a, S> {
@@ -319,6 +368,7 @@ impl<'a, S: System> Report<'a, S> {
             system,
             losses: Arc::default(),
             watched: Vec::new(),
+            asker: None,
         }
     }
 
@@ -330,7 +380,8 @@ impl<'a, S: System> Report<'a, S> {
         let _ = self.out.flush();
     }
 
-    /// The self-test's result, and what to know about lost devices.
+    /// The self-test's result, and what to know about lost devices. It does not wait whether the
+    /// last one is lost.
     pub fn close(&mut self, result: &str) {
         self.look_for_late_losses();
         self.line(result);
@@ -430,7 +481,9 @@ impl<'a, S: System> Report<'a, S> {
     fn may_start(&mut self, name: &str, encoder: Option<&CardEncoder>) -> bool {
         loop {
             self.look_for_late_losses();
-            let next = lock(&self.losses).next(encoder, self.system.now());
+            let closed = self.watched.iter().filter_map(|w| w.closed.as_ref());
+            let closed: Vec<_> = closed.map(|closed| closed.until).collect();
+            let next = lock(&self.losses).next(encoder, &closed, self.system.now());
             match next {
                 Next::Start => return true,
                 Next::Skip => {
@@ -466,6 +519,7 @@ impl<'a, S: System> Report<'a, S> {
             name: name.into(),
             encoder: encoder.filter(|_| held.encoder).cloned(),
             device: ManuallyDrop::new(held.device),
+            closed: held.closed,
             asked: None,
         }));
         for (of, reason) in self.newly_lost() {
@@ -491,11 +545,16 @@ impl<'a, S: System> Report<'a, S> {
         self.line(&format!("  after {name}: {}", lost_because(reason)));
     }
 
-    /// Looks at the devices that were left behind and counts those that are lost by now. Gives the
+    /// Looks at the devices that can still be lost and counts those that are by now. Gives the
     /// names of their checks and the reasons.
     fn newly_lost(&mut self) -> Vec<(String, u32)> {
         let mut found = Vec::new();
-        for mut watched in std::mem::take(&mut self.watched) {
+        let mut watched = std::mem::take(&mut self.watched);
+        // If a crash takes several, what did not close is the likely reason, or else what closed
+        // last.
+        watched.sort_by_key(|w| w.closed.as_ref().map(|closed| Reverse(closed.until)));
+        for mut watched in watched {
+            let now = self.system.now();
             // Who has not answered in time once is not waited for again.
             let (answer, limit) = match watched.asked.take() {
                 Some(answer) => (answer, Duration::ZERO),
@@ -503,27 +562,57 @@ impl<'a, S: System> Report<'a, S> {
             };
             match answer.recv_timeout(limit) {
                 Ok(Some(reason)) => {
-                    lock(&self.losses).lost(watched.encoder, self.system.now());
+                    let mut losses = lock(&self.losses);
+                    let closed = watched.closed.as_ref();
+                    let alone = closed.is_none_or(|closed| closed.losses == losses.total);
+                    losses.lost(watched.encoder.filter(|_| alone), now);
                     found.push((watched.name, reason));
                     continue;
                 }
-                Err(RecvTimeoutError::Timeout) => watched.asked = Some(answer),
-                Ok(None) | Err(RecvTimeoutError::Disconnected) => {}
+                Ok(None) => match &mut watched.closed {
+                    Some(closed) if now >= closed.until => {
+                        let device = watched.device;
+                        let _ = std::thread::Builder::new()
+                            .name("device".into())
+                            .spawn(move || drop(ManuallyDrop::into_inner(device)));
+                        continue;
+                    }
+                    Some(closed) => closed.losses = lock(&self.losses).total,
+                    None => {}
+                },
+                Err(RecvTimeoutError::Timeout) => {
+                    watched.asked = Some(answer);
+                    self.asker = None;
+                }
+                Err(RecvTimeoutError::Disconnected) => {}
             }
             self.watched.push(watched);
         }
         found
     }
 
-    fn ask(&self, device: &S::Device) -> mpsc::Receiver<Option<u32>> {
+    fn ask(&mut self, device: &S::Device) -> mpsc::Receiver<Option<u32>> {
         let (sender, answer) = mpsc::channel();
-        let (system, device) = (self.system.clone(), device.clone());
-        // Without a thread there is no answer, and the next look asks again.
-        let _ = std::thread::Builder::new()
-            .name("device".into())
-            .spawn(move || {
-                let _ = sender.send(system.lost(&device));
-            });
+        let question = Question {
+            device: device.clone(),
+            answer: sender,
+        };
+        let asker = self.asker.get_or_insert_with(|| {
+            let (asker, questions) = mpsc::channel::<Question<S::Device>>();
+            let system = self.system.clone();
+            // Without a thread there is no answer, and the next look asks again.
+            let _ = std::thread::Builder::new()
+                .name("ask".into())
+                .spawn(move || {
+                    for Question { device, answer } in questions {
+                        let _ = answer.send(system.lost(&device));
+                    }
+                });
+            asker
+        });
+        if asker.send(question).is_err() {
+            self.asker = None;
+        }
         answer
     }
 }

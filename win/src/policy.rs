@@ -233,12 +233,17 @@ const REMEMBERED: Duration = Duration::from_secs(5 * 60);
 /// Windows stops the whole PC when it has to reset the graphics driver for the sixth time within
 /// a minute (TdrLimitCount and TdrLimitTime in Microsoft's "Timeout Detection and Recovery"), and
 /// other programs can have a share in that.
-const MOST_LOST: usize = 3;
+pub const MOST_LOST: usize = 3;
 const LOST_TIME: Duration = Duration::from_secs(60);
 /// How long something that was left behind while it closed can still end the graphics driver.
 /// Windows gives a driver 2 s before it resets it, and then 5 s for that (TdrDelay and
 /// TdrDdiDelay). Where it is set to give much more, there cannot be six resets in a minute.
 pub const HANG_TIME: Duration = Duration::from_secs(10);
+/// The same for what has closed well. The graphics card can still work on what it was given last.
+pub const LATE_TIME: Duration = Duration::from_secs(5);
+/// Two devices that are lost within this time are lost by one crash, because a graphics card has to
+/// hang for that long before Windows resets the driver (TdrDelay).
+const ONE_CRASH: Duration = Duration::from_secs(2);
 /// What the viewer and the status say about a lost device.
 pub const DEVICE_LOST: &str = "The graphics driver stopped working";
 
@@ -252,6 +257,16 @@ pub enum Blame {
     /// It was opened at this time, whether that worked or not, and has just been or gave pictures
     /// since.
     Maybe(Instant),
+}
+
+/// An encoder that can be the reason if a device is lost.
+pub struct Suspect {
+    pub card: String,
+    pub kind: EncoderKind,
+    pub blame: Blame,
+    /// Also if the device is lost by the time everything is closed, and not only if that comes
+    /// later.
+    pub at_once: bool,
 }
 
 /// What failed a short while ago. A viewer without a picture connects anew after 4, 6 and 8
@@ -279,6 +294,8 @@ pub enum Blame {
 ///   stream has at that moment, while one viewer replaces another, can still be one more.
 /// - Closing the encoder or the capture can end the driver too. A device counts as lost while that
 ///   goes on, and if something does not close and is left behind, for up to `HANG_TIME` after that.
+///   If all has closed, it counts only if it is lost within `LATE_TIME`. When the next stream has
+///   lost its device to the same crash, that is one loss, and the encoder before gets no blame.
 ///
 /// A stream asks when it starts and when it opens the screen again after a picture. In between it
 /// stays with what works, so one that is in software may stay there much longer than `REMEMBERED`.
@@ -291,6 +308,9 @@ pub struct Known {
     opening: Vec<Failure>,
     /// Encoders that have lost the device once.
     suspects: Vec<Failure>,
+    /// Encoders that get the blame for a loss after their closing when the next stream starts,
+    /// unless a device in use was lost with that one.
+    late: Vec<(Suspect, Instant)>,
     /// The lost devices, as far as `LOST_TIME` before the last one.
     lost: Vec<Loss>,
 }
@@ -298,8 +318,16 @@ pub struct Known {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Loss {
     at: Instant,
+    how: How,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    InUse,
     /// Not lost yet, see `Known::closing`.
-    closing: bool,
+    Closing,
+    /// See `Known::lost_late`.
+    Late,
 }
 
 struct Failure {
@@ -326,6 +354,9 @@ impl Known {
             .extract_if(.., |f| f.age(now) >= STALL_TIME)
             .collect();
         late.into_iter().for_each(|f| self.remember(f));
+        for (s, at) in std::mem::take(&mut self.late) {
+            self.blame(&s.card, s.kind, s.blame, at);
+        }
         self.forget(now);
     }
 
@@ -392,19 +423,38 @@ impl Known {
 
     /// Call once for each graphics device that is lost, whatever was the reason.
     pub fn device_lost(&mut self, now: Instant) {
-        self.count(now, false);
+        let same = |at: Instant| now.saturating_duration_since(at) < ONE_CRASH;
+        self.lost.retain(|l| l.how != How::Late || !same(l.at));
+        self.late.retain(|(_, at)| !same(*at));
+        self.count(now, How::InUse);
+    }
+
+    /// The same for a device that nothing used any more, everything was closed well. `well`: when
+    /// it was not lost yet. Whoever lost another one since then has lost it to the same crash.
+    pub fn lost_late(&mut self, suspect: Option<Suspect>, well: Instant, now: Instant) {
+        let same = |l: &Loss| l.how != How::Closing && l.at >= well;
+        if self.lost.iter().any(same) {
+            return;
+        }
+        self.count(now, How::Late);
+        self.late.extend(suspect.map(|suspect| (suspect, now)));
     }
 
     /// Call before everything that uses a graphics device is closed, and `closed` with the same
     /// time as soon as it is clear whether that has ended the driver, and when.
     pub fn closing(&mut self, now: Instant) {
-        self.count(now, true);
+        self.count(now, How::Closing);
+    }
+
+    #[cfg(test)]
+    pub fn is_closing(&self) -> bool {
+        self.lost.iter().any(|l| l.how == How::Closing)
     }
 
     pub fn closed(&mut self, since: Instant, lost: Option<Instant>) {
         let this = Loss {
             at: since,
-            closing: true,
+            how: How::Closing,
         };
         // It is not there any more if that took longer than a minute.
         if let Some(place) = self.lost.iter().position(|loss| *loss == this) {
@@ -415,10 +465,16 @@ impl Known {
         }
     }
 
-    fn count(&mut self, at: Instant, closing: bool) {
+    fn count(&mut self, at: Instant, how: How) {
         self.lost
             .retain(|loss| at.saturating_duration_since(loss.at) < LOST_TIME);
-        self.lost.push(Loss { at, closing });
+        self.lost.push(Loss { at, how });
+    }
+
+    /// How many devices were lost within the last minute.
+    pub fn lost_lately(&self, now: Instant) -> usize {
+        let lately = |l: &&Loss| now.saturating_duration_since(l.at) < LOST_TIME;
+        self.lost.iter().filter(lately).count()
     }
 
     /// When no graphics device may be made now: how many were lost, and for how long to make none.
@@ -1723,6 +1779,63 @@ mod tests {
         known.closing(t0 + minute);
         known.closed(t0 + minute, Some(t0 + minute));
         assert_eq!(left(&known, t0 + minute), Some((3, minute)));
+    }
+
+    #[test]
+    fn one_crash_counts_once_although_it_takes_a_closed_device_too() {
+        let t0 = Instant::now();
+        let at = |time| t0 + ms(time);
+        let suspect = || {
+            Some(Suspect {
+                card: "a".into(),
+                kind: HARD_H264,
+                blame: Blame::Maybe(t0),
+                at_once: false,
+            })
+        };
+        // Who notices first does not matter. An encoder that opens notices nothing for a second.
+        for (in_use, closed) in [(2000, 2050), (2060, 2050), (3500, 2050)] {
+            let mut known = known("one display", t0);
+            for crash in [0, 20_000] {
+                if in_use < closed {
+                    known.device_lost(at(crash + in_use));
+                }
+                known.lost_late(suspect(), at(crash + 1950), at(crash + closed));
+                if in_use > closed {
+                    known.device_lost(at(crash + in_use));
+                }
+            }
+            assert_eq!(known.lost.len(), 2, "{in_use}");
+            // It can have been the encoder in use as well, which has its own blame.
+            starts(&mut known, "one display", at(30_000));
+            assert_eq!(encoders(&known, &ALL).0, ALL, "{in_use}");
+        }
+
+        // Two crashes, in both orders, and a device that is being closed says nothing.
+        let mut known = known("one display", t0);
+        known.device_lost(at(0));
+        known.closing(at(2990));
+        known.lost_late(None, at(2950), at(3050));
+        known.device_lost(at(5050));
+        assert_eq!(known.lost.len(), 4);
+    }
+
+    #[test]
+    fn an_encoder_gets_the_blame_for_what_comes_after_its_closing() {
+        let t0 = Instant::now();
+        let mut known = known("one display", t0);
+        for (crash, order) in [(0, ALL), (20_000, [HARD_H265, SOFT_H264, HARD_H264])] {
+            let suspect = Suspect {
+                card: "a".into(),
+                kind: HARD_H264,
+                blame: Blame::Maybe(t0 + ms(crash)),
+                at_once: false,
+            };
+            let (well, now) = (t0 + ms(crash + 1950), t0 + ms(crash + 2050));
+            known.lost_late(Some(suspect), well, now);
+            starts(&mut known, "one display", t0 + ms(crash + 2100));
+            assert_eq!(encoders(&known, &ALL).0, order);
+        }
     }
 
     #[test]

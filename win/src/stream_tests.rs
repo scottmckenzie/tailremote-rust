@@ -68,12 +68,16 @@ enum Killer {
     /// Closing the capture.
     ClosingCapture,
     CaptureLeftBehind,
+    /// Everything closes well, and the driver stops working `HANGS_FOR` later.
+    AfterClosing,
     /// The capture does not open, and what is left behind of it ends the driver.
     OpeningLeftBehind,
 }
 
 /// More than it takes to open the screen again.
 const LATE: Duration = Duration::from_millis(50);
+/// So long Windows waits for a graphics card that hangs, by the clock for `Known`.
+const HANGS_FOR: Duration = Duration::from_secs(2);
 
 /// How the PC behaves. Tests change it while the stream runs.
 struct Pc {
@@ -110,8 +114,12 @@ struct Pc {
     over: bool,
     panics: bool,
 
-    /// The graphics devices there are. True: it is lost.
-    devices: Vec<Weak<AtomicBool>>,
+    /// The graphics devices that are not lost.
+    devices: Vec<Weak<Card>>,
+    /// Those that are, and perhaps nobody has noticed.
+    gone: Vec<Weak<Card>>,
+    /// When the driver will stop working because of this device, by the clock for `Known`.
+    dying: Vec<(Instant, Arc<Card>)>,
     /// When one was lost, by the clock for `Known`.
     losses: Vec<Instant>,
     /// What was left behind so far, and how much of that will still end the driver.
@@ -138,11 +146,43 @@ impl Pc {
 
     /// The graphics driver stops working. Every device is lost and stays so.
     fn crash(&mut self) {
-        let now = self.now();
-        for device in self.devices.drain(..).filter_map(|d| d.upgrade()) {
-            device.store(true, Ordering::SeqCst);
-            self.losses.push(now);
+        self.crash_at(self.now());
+    }
+
+    fn crash_at(&mut self, at: Instant) {
+        let hit: Vec<_> = self.devices.drain(..).filter_map(|d| d.upgrade()).collect();
+        let mut used = 0;
+        for card in &hit {
+            card.lost.store(true, Ordering::SeqCst);
+            used += usize::from(!card.closed.load(Ordering::SeqCst));
+            self.gone.push(Arc::downgrade(card));
         }
+        // A closed one that is hit as well does not make it a second crash.
+        let losses = used.max(usize::from(!hit.is_empty()));
+        self.losses.extend(std::iter::repeat_n(at, losses));
+    }
+
+    /// What was to happen until now happens.
+    fn pass(&mut self) {
+        let now = self.now();
+        for (at, card) in self
+            .dying
+            .extract_if(.., |(at, _)| *at <= now)
+            .collect::<Vec<_>>()
+        {
+            if !card.lost.load(Ordering::SeqCst) {
+                self.crash_at(at);
+            }
+        }
+    }
+
+    /// Nobody has a device but those who wait whether something still happens to it.
+    fn is_quiet(&mut self) -> bool {
+        self.pass();
+        self.gone.retain(|card| card.strong_count() > 0);
+        let closed = |card: Arc<Card>| card.closed.load(Ordering::SeqCst);
+        let mut left = self.devices.iter().filter_map(Weak::upgrade);
+        self.pending == 0 && self.gone.is_empty() && left.all(closed)
     }
 
     /// Windows stops the whole PC when this is more than five.
@@ -158,6 +198,7 @@ impl Pc {
 
 /// Something that uses this device is left behind, and that ends the driver a little later.
 fn leave_behind(pc: &Arc<Mutex<Pc>>, device: &FakeDevice) {
+    device.card.unclosed.store(true, Ordering::SeqCst);
     {
         let mut pc = lock(pc);
         pc.left_behind += 1;
@@ -176,15 +217,36 @@ fn leave_behind(pc: &Arc<Mutex<Pc>>, device: &FakeDevice) {
 
 struct FakeMachine(Arc<Mutex<Pc>>);
 
+#[derive(Default)]
+struct Card {
+    lost: AtomicBool,
+    /// Nothing uses it any more.
+    closed: AtomicBool,
+    /// Something that uses it was left behind.
+    unclosed: AtomicBool,
+}
+
 #[derive(Clone)]
 struct FakeDevice {
     pc: Arc<Mutex<Pc>>,
-    lost: Arc<AtomicBool>,
+    card: Arc<Card>,
 }
 
 impl Device for FakeDevice {
     fn lost(&self) -> bool {
-        self.lost.load(Ordering::SeqCst)
+        lock(&self.pc).pass();
+        self.card.lost.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        // What is not closed may hold the driver's lock.
+        assert!(!self.card.unclosed.load(Ordering::SeqCst));
+        let mut pc = lock(&self.pc);
+        self.card.closed.store(true, Ordering::SeqCst);
+        if pc.killer == Some(Killer::AfterClosing) {
+            let at = pc.now() + HANGS_FOR;
+            pc.dying.push((at, self.card.clone()));
+        }
     }
 
     fn now(&self) -> Instant {
@@ -255,11 +317,11 @@ impl Machine for FakeMachine {
         if pc.unplugged {
             return error("DISPLAY1 is gone", false, None);
         }
-        let lost = Arc::new(AtomicBool::new(false));
-        pc.devices.push(Arc::downgrade(&lost));
+        let card = Arc::new(Card::default());
+        pc.devices.push(Arc::downgrade(&card));
         let device = FakeDevice {
             pc: self.0.clone(),
-            lost,
+            card,
         };
         if let Some(Killer::Opening | Killer::Opened) = pc.killer {
             pc.crash();
@@ -489,7 +551,10 @@ impl Drop for FakeCoder {
             std::thread::sleep(Duration::from_millis(5));
         }
         match killer {
-            Some(Killer::Closing | Killer::ClosingSlowly) => lock(&self.pc).crash(),
+            // What is lost already gives the graphics card nothing more to do.
+            Some(Killer::Closing | Killer::ClosingSlowly) if !self.device.lost() => {
+                lock(&self.pc).crash();
+            }
             Some(Killer::EncoderLeftBehind) => leave_behind(&self.pc, &self.device),
             _ => {}
         }
@@ -638,6 +703,8 @@ impl Test {
                 over: false,
                 panics: false,
                 devices: Vec::new(),
+                gone: Vec::new(),
+                dying: Vec::new(),
                 losses: Vec::new(),
                 left_behind: 0,
                 pending: 0,
@@ -697,8 +764,8 @@ impl Test {
 
 /// Waits until what was left behind has done its harm and the streams have noted that.
 fn settle(t: &Test) {
-    wait_until("nobody looks at a device any more", || {
-        t.pc().pending == 0 && Arc::strong_count(&t.pc) == 1
+    wait_until("nobody closes a device any more", || {
+        t.pc().is_quiet() && !lock(&t.known).is_closing()
     });
 }
 
@@ -1644,6 +1711,7 @@ fn the_driver_is_never_lost_more_than_three_times_in_a_minute() {
         killer(Killer::EncoderLeftBehind),
         killer(Killer::ClosingCapture),
         killer(Killer::CaptureLeftBehind),
+        killer(Killer::AfterClosing),
         killer(Killer::OpeningLeftBehind),
     ] {
         for codec in [H264, H265] {
@@ -1670,7 +1738,10 @@ fn the_driver_is_never_lost_more_than_three_times_in_a_minute() {
                     if paused && told.is_some() {
                         assert_waits(told);
                     }
-                    t.pc().later += Duration::from_secs(7);
+                    // Meanwhile the driver may stop working over what is closed.
+                    t.pc().later += HANGS_FOR;
+                    settle(&t);
+                    t.pc().later += Duration::from_secs(7) - HANGS_FOR;
                 }
                 let pc = t.pc();
                 let most = pc.most_lost_in_a_minute();
@@ -1808,15 +1879,48 @@ fn closing_the_capture_can_end_the_driver_three_times_a_minute_at_most() {
 }
 
 #[test]
-fn an_encoder_that_ends_the_driver_after_it_was_left_behind_is_passed_over() {
-    let t = Test::new();
-    t.pc().killer = Some(Killer::EncoderLeftBehind);
-    for software in [false, false, true] {
-        assert_eq!(connect(&t), (vec![(H264, software)], None));
-        settle(&t);
+fn an_encoder_that_ends_the_driver_after_it_was_closed_is_passed_over() {
+    for killer in [Killer::EncoderLeftBehind, Killer::AfterClosing] {
+        let t = Test::new();
+        t.pc().killer = Some(killer);
+        for software in [false, false, true] {
+            assert_eq!(connect(&t), (vec![(H264, software)], None), "{killer:?}");
+            t.pc().later += HANGS_FOR;
+            settle(&t);
+        }
+        assert_waits(connect(&t).1);
+        assert_eq!(t.pc().losses.len(), 3, "{killer:?}");
     }
-    assert_waits(connect(&t).1);
-    assert_eq!(t.pc().losses.len(), 3);
+}
+
+/// The device of the viewer before is still being looked at then, and one crash of the driver
+/// takes both.
+#[test]
+fn a_viewer_that_comes_back_at_once_has_as_many_tries_as_any_other() {
+    let (hard265, hard264, soft) = ((H265, false), (H264, false), (H264, true));
+    let t = viewer_for(H265);
+    assert_eq!(connect(&t), (vec![hard265], None));
+    {
+        let mut pc = t.pc();
+        pc.encoder = software_works_and_hardware(Encoder::KillsDevice);
+        // So that whoever looks at the other device has noticed it before the next crash.
+        pc.open_time = [Duration::from_millis(400); 3];
+    }
+    assert_eq!(connect(&t), (vec![hard265, hard264, soft], None));
+    assert_eq!(t.pc().losses.len(), 2);
+
+    // Another program ends the driver, and the encoder has nothing to do with it.
+    let t = Test::new();
+    assert_eq!(connect(&t), (vec![hard264], None));
+    t.pc().open_time[1] = Duration::from_millis(400);
+    t.pc().encoders.clear();
+    let stream = t.start();
+    wait_until("it opens", || t.pc().encoders.len() == 1);
+    t.pc().crash();
+    t.viewer.wait_for_frames(20);
+    drop(stream);
+    assert_eq!(t.encoders(), [hard264; 2]);
+    assert_eq!(connect(&t), (vec![hard264], None));
 }
 
 #[test]

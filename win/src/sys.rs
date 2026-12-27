@@ -160,6 +160,19 @@ pub(crate) fn removed_reason(device: &ID3D11Device) -> Option<Error> {
     unsafe { device.GetDeviceRemovedReason() }.err()
 }
 
+/// Call when everything that used this device is closed. Direct3D may put off the end of such
+/// objects until the next `Flush`, and the pipeline holds what was drawn with last. Without this a
+/// closed duplication could stand in the way of the next one as long as the device exists.
+pub(crate) fn let_go_of_closed(device: &ID3D11Device) {
+    // SAFETY: plain calls on live interfaces, and nobody draws with the device any more.
+    unsafe {
+        if let Ok(context) = device.GetImmediateContext() {
+            context.ClearState();
+            context.Flush();
+        }
+    }
+}
+
 /// Windows strings in fixed arrays end at the first zero.
 pub(crate) fn wide(text: &[u16]) -> String {
     let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
