@@ -7,14 +7,15 @@
 
 use crate::policy::without_paths;
 use std::cell::Cell;
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Once, OnceLock, mpsc};
 use std::time::Duration;
-use windows::Win32::Foundation::FreeLibrary;
+use windows::Win32::Foundation::{FreeLibrary, STATUS_CONTROL_C_EXIT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 use windows::Win32::System::Com::{
     APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, CoGetApartmentType, CoIncrementMTAUsage,
 };
+use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::Diagnostics::Debug::{
     FORMAT_MESSAGE_FROM_HMODULE, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW,
 };
@@ -25,10 +26,20 @@ use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::core::{Error, HRESULT, PWSTR, w};
+use windows::core::{BOOL, Error, HRESULT, PWSTR, w};
 
-/// Call once when the program starts, before anything asks Windows about displays or windows.
+/// How long the end of the program waits until the mouse buttons are up.
+const LIFT_LIMIT: Duration = Duration::from_secs(1);
+
+/// Call once when the program starts, before anything asks Windows about displays or windows, or
+/// uses a graphics driver.
 pub fn init() {
+    static CONSOLE: Once = Once::new();
+    CONSOLE.call_once(|| {
+        // SAFETY: the function never goes away. Without a console, where this can fail, there is
+        // no Ctrl+C either.
+        let _ = unsafe { SetConsoleCtrlHandler(Some(console_ends), true) };
+    });
     // Without this Windows reports scaled sizes for displays with a scale above 100%.
     // SAFETY: takes a constant and touches no memory of ours.
     let result =
@@ -37,14 +48,28 @@ pub fn init() {
     let _ = result;
 }
 
-/// Ends the program at once, with no mouse button held down. A normal exit runs the clean-up code of the graphics drivers, which
-/// can wait forever for a driver thread that was left behind.
+/// Windows calls this on a thread of its own when someone presses Ctrl+C or closes the console. Its
+/// own answer would be a normal exit, see `end`.
+unsafe extern "system" fn console_ends(_event: u32) -> BOOL {
+    end(STATUS_CONTROL_C_EXIT.0 as u32)
+}
+
+/// Ends the program at once, with no mouse button held down.
 pub fn exit(code: u8) -> ! {
-    // Kept, so that no viewer presses one again.
-    std::mem::forget(crate::mouse::lift_all());
+    end(code.into())
+}
+
+/// A normal exit runs the clean-up code of the graphics drivers, which can wait forever for a
+/// driver thread that was left behind.
+fn end(code: u32) -> ! {
+    // Not on this thread: another one may hang while it presses a button, and nothing here may
+    // wait for that. The lock is kept, so that no viewer presses one again.
+    finish_within(LIFT_LIMIT, "lift-buttons", || {
+        std::mem::forget(crate::mouse::lift_all());
+    });
     // SAFETY: the pseudo handle of this process is always valid and needs no closing.
-    let _ = unsafe { TerminateProcess(GetCurrentProcess(), u32::from(code)) };
-    std::process::exit(i32::from(code))
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), code) };
+    std::process::exit(code as i32)
 }
 
 /// Makes sure the calling thread is in the multithreaded apartment, so COM pointers can go from
@@ -170,4 +195,92 @@ pub(crate) fn finish_within(
         return false;
     }
     started.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::patience::PATIENCE;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+    use windows::Win32::System::Console::{CTRL_C_EVENT, GenerateConsoleCtrlEvent};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+    use windows::core::s;
+
+    /// Takes a lock of Windows that every normal exit needs, as a driver that hangs in its clean-up
+    /// code does.
+    fn block_a_normal_exit() {
+        // SAFETY: constant names, and ntdll.dll is in every process for as long as it runs.
+        let lock = unsafe {
+            let ntdll = GetModuleHandleW(w!("ntdll.dll")).expect("ntdll.dll");
+            GetProcAddress(ntdll, s!("RtlAcquirePebLock")).expect("RtlAcquirePebLock")
+        };
+        // SAFETY: the function takes no arguments and gives nothing back. This thread keeps the
+        // lock for ever, and what the program does until its end works without it.
+        unsafe { lock() };
+    }
+
+    /// What the test below starts as a program of its own. Like the self-test it has no `Mouse`.
+    #[test]
+    #[ignore = "ends the program"]
+    fn ends_while_a_driver_hangs() {
+        crate::init();
+        // It hangs while it presses a button, among other things.
+        let (locked, is_locked) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _down = crate::mouse::lift_all();
+            block_a_normal_exit();
+            locked.send(()).unwrap();
+            std::thread::sleep(PATIENCE * 4);
+        });
+        is_locked.recv().unwrap();
+        println!("\nhangs");
+        std::io::stdout().flush().unwrap();
+        let mut way = String::new();
+        std::io::stdin().read_line(&mut way).unwrap();
+        if way.trim() == "exit" {
+            exit(7);
+        }
+        // Whoever started the tests may have switched Ctrl+C off, and programs inherit that.
+        // SAFETY: a plain call without pointers.
+        unsafe { SetConsoleCtrlHandler(None, false) }.expect("SetConsoleCtrlHandler");
+        // SAFETY: a plain call. Zero is everything on this console, which is this program.
+        unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) }.expect("GenerateConsoleCtrlEvent");
+        std::thread::sleep(PATIENCE * 4);
+    }
+
+    #[test]
+    fn the_program_ends_although_a_driver_hangs() {
+        for (way, want) in [("exit", 7), ("ctrl-c", STATUS_CONTROL_C_EXIT.0 as u32)] {
+            let mut program = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "sys::tests::ends_while_a_driver_hangs"])
+                .args(["--ignored", "--nocapture"])
+                // On a console of its own that nobody sees.
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut lines = BufReader::new(program.stdout.take().unwrap()).lines();
+            let hangs = lines.any(|line| line.unwrap() == "hangs");
+            let mut input = program.stdin.take().unwrap();
+            writeln!(input, "{way}").unwrap();
+            let begun = Instant::now();
+            let ended = loop {
+                match program.try_wait().unwrap() {
+                    None if begun.elapsed() < PATIENCE => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    ended => break ended,
+                }
+            };
+            let _ = program.kill();
+            assert!(hangs, "{way}: it did not come that far");
+            let code = ended.and_then(|ended| ended.code());
+            assert_eq!(code.map(|c| c as u32), Some(want), "{way}");
+        }
+    }
 }

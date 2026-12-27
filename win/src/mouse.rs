@@ -4,10 +4,9 @@ use crate::display::{monitor, place};
 use crate::policy::{HeldButtons, Rect, to_virtual_desktop};
 use protocol::input::{InputMessage, MoveOrder};
 use protocol::media::InputSink;
-use std::sync::{Mutex, MutexGuard, Once, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Gdi::HMONITOR;
-use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetLastInputInfo, INPUT, INPUT_0, INPUT_MOUSE, LASTINPUTINFO, MOUSE_EVENT_FLAGS,
@@ -19,7 +18,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     XBUTTON1, XBUTTON2,
 };
-use windows::core::BOOL;
 
 /// How often to look for a display that is gone.
 const SEARCH_PAUSE: Duration = Duration::from_secs(1);
@@ -42,14 +40,6 @@ pub(crate) fn lift_all() -> MutexGuard<'static, u8> {
         }
     }
     down
-}
-
-/// Windows calls this on a thread of its own when someone presses Ctrl+C or closes the console,
-/// and then ends the program.
-unsafe extern "system" fn console_ends(_event: u32) -> BOOL {
-    std::mem::forget(lift_all());
-    // Not dealt with, so that Windows' own answer follows, which is the end.
-    false.into()
 }
 
 /// How long ago someone last used mouse or keyboard, a viewer or `nudge` included. None when
@@ -88,12 +78,6 @@ pub struct Mouse {
 
 impl Mouse {
     pub fn new(display_id: &str) -> Result<Self, String> {
-        static HANDLER: Once = Once::new();
-        HANDLER.call_once(|| {
-            // SAFETY: the function never goes away. Without a console, where this can fail,
-            // there is no Ctrl+C either.
-            let _ = unsafe { SetConsoleCtrlHandler(Some(console_ends), true) };
-        });
         let monitor = monitor(display_id).ok_or_else(|| format!("{display_id} is gone"))?;
         Ok(Self {
             id: display_id.into(),
@@ -260,7 +244,9 @@ mod tests {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use windows::Win32::Foundation::POINT;
-    use windows::Win32::System::Console::{CTRL_C_EVENT, GenerateConsoleCtrlEvent};
+    use windows::Win32::System::Console::{
+        CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
+    };
     use windows::Win32::System::Threading::CREATE_NO_WINDOW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VIRTUAL_KEY, VK_XBUTTON1, VK_XBUTTON2,
