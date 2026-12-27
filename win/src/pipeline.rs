@@ -368,7 +368,12 @@ impl Screen for PcScreen {
             fps: setup.fps,
             bitrate: setup.bitrate,
         };
-        Encoder::open(config, on_frame)
+        #[cfg(test)]
+        let begin = Instant::now();
+        let encoder = Encoder::open(config, on_frame)?;
+        #[cfg(test)]
+        tests::encoder_opened(begin.elapsed());
+        Ok(encoder)
     }
 
     fn prepare(&mut self) -> Result<(), String> {
@@ -421,11 +426,14 @@ mod tests {
     /// Where the milliseconds of each new picture went, in the order in which they passed.
     /// Only the films of the real screen write here, one at a time.
     static FILMED: Mutex<Filmed> = Mutex::new(Filmed {
+        opening: Duration::ZERO,
         came: 0,
         passed: Vec::new(),
     });
 
     struct Filmed {
+        /// How long the encoder took to open.
+        opening: Duration,
         /// How many pictures the capture gave. Not all of them pass.
         came: usize,
         passed: Vec<Passed>,
@@ -440,6 +448,10 @@ mod tests {
         /// Conversion and the call of the encoder.
         hand_over: Duration,
         submitted: Instant,
+    }
+
+    pub(super) fn encoder_opened(time: Duration) {
+        FILMED.lock().unwrap().opening = time;
     }
 
     /// The times of the newest picture.
@@ -657,8 +669,9 @@ mod tests {
         assert!(rate > 5.0, "only {rate:.1} frames per second");
         say(&format!(
             "video chain {name}: {rate:.1} frames per second, capture to encoded {whole} ms \
-             (p50/p95), of these: {steps}; first frame after {:.0} ms, stopped in {:.0} ms, {} \
-             dropped, {} ({})",
+             (p50/p95), of these: {steps}; encoder opened in {:.0} ms, first frame after {:.0} \
+             ms, stopped in {:.0} ms, {} dropped, {} ({})",
+            FILMED.lock().unwrap().opening.as_secs_f64() * 1000.0,
             first.as_secs_f64() * 1000.0,
             stopped.as_secs_f64() * 1000.0,
             stats.frames_dropped,

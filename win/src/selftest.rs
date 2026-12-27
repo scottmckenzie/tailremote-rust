@@ -943,6 +943,7 @@ fn check_encoder(target: &Target, run: Run, log: &Log<Encoded>) -> Result<Encode
         fps,
         bitrate: BITRATE,
     };
+    let begin = Instant::now();
     let encoder = Encoder::open_trial(
         config,
         trial,
@@ -962,7 +963,11 @@ fn check_encoder(target: &Target, run: Run, log: &Log<Encoded>) -> Result<Encode
                 .push(got);
         }),
     )?;
-    log.line(format!("encoder: {}", without_paths(encoder.name())));
+    log.line(format!(
+        "encoder: {}, opened in {}",
+        without_paths(encoder.name()),
+        ms(Some(begin.elapsed()))
+    ));
     log.line(format!("profile: {}", encoder.profile()));
     let refused = encoder.refused();
     for refusal in &refused {

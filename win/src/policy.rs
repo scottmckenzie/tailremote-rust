@@ -233,8 +233,10 @@ const REMEMBERED: Duration = Duration::from_secs(5 * 60);
 /// seconds and then gives up, and every connection is a new stream, which must not lose the same
 /// time again. The rules, for encoders and ways of capturing alike:
 ///
-/// - What fails before its first picture is remembered. So is an encoder that is still not open
-///   after `STALL_TIME`: the stream that waits for it may never return to say so.
+/// - What a stream gives up is remembered: what fails before its first picture, and an encoder that
+///   has given some when it fails twice.
+/// - So is an encoder that takes `STALL_TIME` or longer to open, because few viewers wait for it.
+///   That may never return, so the next stream looks for it.
 /// - What is remembered is tried last, and what failed the longest ago is the first of that. So
 ///   no stream gives up before it has tried everything, and each connection begins with
 ///   something else than the one before.
@@ -243,7 +245,8 @@ const REMEMBERED: Duration = Duration::from_secs(5 * 60);
 ///   a picture, which it can if some viewer plays nothing else.
 /// - Not remembered is a capture that fails while the display may still be waking up.
 ///
-/// A stream asks once, when it starts. What others find out later does not disturb it.
+/// A stream asks when it starts and when it opens the screen again after a picture. In between it
+/// stays with what works, so one that is in software may stay there much longer than `REMEMBERED`.
 #[derive(Default)]
 pub struct Known {
     /// `Hardware::all`.
@@ -270,12 +273,22 @@ impl Known {
                 ..Self::default()
             };
         }
-        let age = |f: &Failure| now.saturating_duration_since(f.at);
-        for hangs in self.opening.extract_if(.., |f| age(f) >= STALL_TIME) {
-            self.failures.retain(|f| !f.is(&hangs.card, hangs.way));
-            self.failures.push(hangs);
-        }
-        self.failures.retain(|f| age(f) < REMEMBERED);
+        let late: Vec<_> = self
+            .opening
+            .extract_if(.., |f| f.age(now) >= STALL_TIME)
+            .collect();
+        late.into_iter().for_each(|f| self.remember(f));
+        self.forget(now);
+    }
+
+    /// Drops what is too old.
+    pub fn forget(&mut self, now: Instant) {
+        self.failures.retain(|f| f.age(now) < REMEMBERED);
+    }
+
+    fn remember(&mut self, failure: Failure) {
+        self.failures.retain(|f| !f.is(&failure.card, failure.way));
+        self.failures.push(failure);
     }
 
     /// `ways`, the best of them first, in the order in which to try them. If that does not begin
@@ -295,11 +308,9 @@ impl Known {
     }
 
     pub fn failed(&mut self, card: &str, way: impl Into<Way>, reason: &str, now: Instant) {
-        let way = way.into();
-        self.failures.retain(|f| !f.is(card, way));
-        self.failures.push(Failure {
+        self.remember(Failure {
             card: card.into(),
-            way,
+            way: way.into(),
             reason: reason.into(),
             at: now,
         });
@@ -321,15 +332,23 @@ impl Known {
         });
     }
 
-    pub fn opened(&mut self, card: &str, kind: EncoderKind, since: Instant) {
-        self.opening
-            .retain(|f| !(f.is(card, kind.into()) && f.at == since));
+    pub fn opened(&mut self, card: &str, kind: EncoderKind, since: Instant, now: Instant) {
+        let this = |f: &mut Failure| f.is(card, kind.into()) && f.at == since;
+        // When a later stream has found it, there is nothing to add.
+        let note = self.opening.extract_if(.., this).next();
+        if let Some(late) = note.filter(|f| f.age(now) >= STALL_TIME) {
+            self.remember(late);
+        }
     }
 }
 
 impl Failure {
     fn is(&self, card: &str, way: Way) -> bool {
         self.card == card && self.way == way
+    }
+
+    fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.at)
     }
 }
 
@@ -1327,13 +1346,13 @@ mod tests {
         starts(&mut known, "one display", t0 + ms(2000));
         assert_eq!(encoders(&known, &ALL).0, ALL);
         known.opening("a", HARD_H265, t0 + ms(2000));
-        known.opened("a", HARD_H265, t0 + ms(2000));
+        known.opened("a", HARD_H265, t0 + ms(2000), t0 + ms(2100));
         starts(&mut known, "one display", t0 + ms(4000));
         let order = [HARD_H264, SOFT_H264, HARD_H265];
         let why = "opening the encoder took too long";
         assert_eq!(encoders(&known, &ALL), (order.into(), why.into()));
         // That it returns at last does not make it better.
-        known.opened("a", HARD_H265, t0);
+        known.opened("a", HARD_H265, t0, t0 + ms(5000));
         starts(&mut known, "one display", t0 + ms(6000));
         assert_eq!(encoders(&known, &ALL).0, order);
         // It counts from when it began.
@@ -1341,8 +1360,28 @@ mod tests {
         assert_eq!(encoders(&known, &ALL).0, ALL);
         // One that has returned leaves nothing behind.
         known.opening("a", HARD_H265, t0 + REMEMBERED);
-        known.opened("a", HARD_H265, t0 + REMEMBERED);
-        starts(&mut known, "one display", t0 + REMEMBERED + ms(60_000));
+        known.opened("a", HARD_H265, t0 + REMEMBERED, t0 + REMEMBERED + ms(2400));
+        let later = t0 + REMEMBERED + ms(60_000);
+        starts(&mut known, "one display", later);
+        assert_eq!(encoders(&known, &ALL).0, ALL);
+
+        // It returns before the next stream starts. Unless a picture follows, that one must not
+        // begin with it.
+        for works in [false, true] {
+            known.opening("a", HARD_H265, later);
+            known.opened("a", HARD_H265, later, later + STALL_TIME);
+            if works {
+                known.worked("a", HARD_H265);
+            }
+            starts(&mut known, "one display", later + ms(4000));
+            let expected = if works { ALL } else { order };
+            assert_eq!(encoders(&known, &ALL).0, expected);
+        }
+        // One that returns after another stream has got it to work changes nothing.
+        known.opening("a", HARD_H265, later);
+        starts(&mut known, "one display", later + ms(4000));
+        known.worked("a", HARD_H265);
+        known.opened("a", HARD_H265, later, later + ms(5000));
         assert_eq!(encoders(&known, &ALL).0, ALL);
     }
 

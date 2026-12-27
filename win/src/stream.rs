@@ -166,21 +166,8 @@ where
                     let ended = Ended(control.clone());
                     let mut machine = machine();
                     let hardware = machine.hardware();
-                    let (order, encoders) = {
-                        let (mut known, card) = (lock(&known), &hardware.card);
-                        known.check(&hardware, machine.now());
-                        let (methods, no_method) = known.order(card, capture.methods());
-                        let all = encoders_for(settings.codec, settings.fallback);
-                        let (kinds, no_encoder) = known.order(card, &all);
-                        // That it does not begin with the best shows in the figures, and this is
-                        // why.
-                        let why = no_method.into_iter().chain(no_encoder);
-                        if let Some((_, reason)) = why.max_by_key(|(at, _)| *at) {
-                            control.lock().stats.error =
-                                format!("{reason} (in an earlier session)");
-                        }
-                        (CaptureOrder::new(methods), EncoderSteps::new(kinds))
-                    };
+                    lock(&known).check(&hardware, machine.now());
+                    let kinds = encoders_for(settings.codec, settings.fallback);
                     let film = Film {
                         awake: machine.awake(),
                         machine,
@@ -188,8 +175,11 @@ where
                         sink: frames,
                         known,
                         card: hardware.card,
-                        capture: order,
-                        encoders,
+                        methods: capture.methods(),
+                        capture: CaptureOrder::new(capture.methods().into()),
+                        encoders: EncoderSteps::new(kinds.clone()),
+                        kinds,
+                        good: false,
                         keys: KeyframeRequests::new(),
                         pace: Pace::new(wishes.fps),
                         wishes,
@@ -374,8 +364,14 @@ struct Film<M> {
     card: String,
     /// The display is on: it was from the beginning, or there was a picture of it.
     awake: bool,
+    /// What there is to choose from, the best first.
+    methods: &'static [Method],
+    kinds: Vec<EncoderKind>,
+    /// What was chosen, see `choose`.
     capture: CaptureOrder,
     encoders: EncoderSteps,
+    /// The screen that was open last gave the viewer a picture.
+    good: bool,
     keys: KeyframeRequests,
     pace: Pace,
     wishes: Wishes,
@@ -407,8 +403,17 @@ enum Cut {
 impl<M: Machine> Film<M> {
     /// Ends when the stream is stopped, or with the reason why there can be no video.
     fn run(mut self) -> Result<(), String> {
+        // That it does not begin with the best shows in the figures, and this is why.
+        if let Some(reason) = self.choose() {
+            self.control.lock().stats.error = format!("{reason} (in an earlier session)");
+        }
         while !self.control.stopped() {
             self.control.step();
+            // The picture is interrupted anyway, so this may lead back to something better. After
+            // a failure without a picture the row goes on instead.
+            if std::mem::take(&mut self.good) {
+                self.choose();
+            }
             let method = self.capture.method();
             let cut = match self.machine.open(method, self.wishes.show_cursor) {
                 Ok(mut screen) => {
@@ -430,6 +435,20 @@ impl<M: Machine> Film<M> {
             }
         }
         Ok(())
+    }
+
+    /// Decides from what is known now in which order to try what there is. Returns why that does
+    /// not begin with the best.
+    fn choose(&mut self) -> Option<String> {
+        let mut known = lock(&self.known);
+        known.forget(self.machine.now());
+        let (methods, no_method) = known.order(&self.card, self.methods);
+        let (kinds, no_encoder) = known.order(&self.card, &self.kinds);
+        self.capture = CaptureOrder::new(methods);
+        self.encoders = EncoderSteps::new(kinds);
+        let why = no_method.into_iter().chain(no_encoder);
+        why.max_by_key(|(at, _)| *at)
+            .map(|(_, reason)| reason.into())
     }
 
     /// Counts a failure and pauses before the same is tried again. An error means that it was
@@ -473,7 +492,8 @@ impl<M: Machine> Film<M> {
                     && !silent.works()
                     && silent.waited >= SUSPICIOUS
                 {
-                    self.remember("the encoder gave no picture until the viewer left");
+                    let reason = "the encoder gave no picture until the viewer left";
+                    self.remember(self.encoders.kind(), reason);
                 }
                 return Cut::Stopped;
             }
@@ -499,20 +519,26 @@ impl<M: Machine> Film<M> {
             // Opened before the first picture is there, so that it does not wait for this.
             let running = match &mut encoder {
                 Some(running) => running,
-                None => match self.open_encoder(screen, fps) {
-                    Ok(running) => encoder.insert(running),
-                    Err(reason) => match self.encoder_failed(screen, false, reason) {
-                        Some(cut) => return cut,
-                        None => continue,
-                    },
-                },
+                None => {
+                    match self.open_encoder(screen, fps) {
+                        Ok(running) => encoder = Some(running),
+                        Err(reason) => {
+                            if let Some(cut) = self.encoder_failed(screen, false, reason) {
+                                return cut;
+                            }
+                        }
+                    }
+                    // That can take seconds, so `now` is long past. The encoder must not be
+                    // blamed for that time.
+                    continue;
+                }
             };
             let backlog = self.sink.backlog();
             running.watch(now, seen && should_encode(1, backlog));
             let works = running.works();
             if works {
                 self.failures = 0;
-                self.shown = true;
+                (self.shown, self.good) = (true, true);
                 if !std::mem::replace(&mut running.noted, true) {
                     lock(&self.known).worked(&self.card, self.encoders.kind());
                 }
@@ -639,10 +665,12 @@ impl<M: Machine> Film<M> {
         if screen.lost() {
             return Some(self.device_lost(worked));
         }
-        if !worked {
-            self.remember(&reason);
+        let kind = self.encoders.kind();
+        let left = self.encoders.failed(worked);
+        if !left || self.encoders.kind() != kind {
+            self.remember(kind, &reason);
         }
-        if !self.encoders.failed(worked) {
+        if !left {
             return Some(self.no_encoder_left(&reason));
         }
         self.failure(reason, !worked).err().map(Cut::GiveUp)
@@ -653,7 +681,7 @@ impl<M: Machine> Film<M> {
     fn device_lost(&mut self, encoder_blameless: bool) -> Cut {
         const REASON: &str = "The graphics driver stopped working";
         if !encoder_blameless {
-            self.remember(REASON);
+            self.remember(self.encoders.kind(), REASON);
             if !self.encoders.failed(false) {
                 return self.no_encoder_left(REASON);
             }
@@ -672,9 +700,9 @@ impl<M: Machine> Film<M> {
         Cut::GiveUp(no_encoder_left(codec, reason))
     }
 
-    /// The present encoder never gave a picture.
-    fn remember(&self, reason: &str) {
-        let (kind, now) = (self.encoders.kind(), self.machine.now());
+    /// The stream is done with this encoder.
+    fn remember(&self, kind: EncoderKind, reason: &str) {
+        let now = self.machine.now();
         lock(&self.known).failed(&self.card, kind, reason, now);
     }
 
@@ -707,9 +735,8 @@ impl<M: Machine> Film<M> {
         let since = self.machine.now();
         lock(&self.known).opening(&self.card, kind, since);
         let coder = screen.open_coder(setup, Box::new(on_frame));
-        lock(&self.known).opened(&self.card, kind, since);
+        lock(&self.known).opened(&self.card, kind, since, self.machine.now());
         let coder = coder?;
-        // Opening takes a while, which is not the encoder being silent.
         let now = Instant::now();
         lock(&work).inside = InFlight::new(now);
         {

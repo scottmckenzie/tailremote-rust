@@ -64,8 +64,8 @@ struct Pc {
     /// Time between two pictures. None: the screen shows its first picture for ever.
     moving: Option<Duration>,
     encoder: Encoders,
-    /// How long it takes to open an encoder.
-    open_time: Duration,
+    /// How long it takes to open each of them.
+    open_time: [Duration; 3],
     /// How long it takes to close one that never gave a picture.
     close_time: Duration,
     encode_time: Duration,
@@ -230,13 +230,13 @@ impl Screen for FakeScreen {
             let mut pc = lock(&self.pc);
             pc.encoders.push(setup);
             pc.bitrate = setup.bitrate;
-            let kind = match (setup.codec, setup.software) {
-                (H265, false) => pc.encoder[0],
-                (H264, false) => pc.encoder[1],
-                (H264, true) => pc.encoder[2],
+            let which = match (setup.codec, setup.software) {
+                (H265, false) => 0,
+                (H264, false) => 1,
+                (H264, true) => 2,
                 (H265, true) => panic!("there is none on Windows"),
             };
-            (kind, pc.open_time, pc.encode_time)
+            (pc.encoder[which], pc.open_time[which], pc.encode_time)
         };
         std::thread::sleep(open_time);
         while kind == Encoder::HangsOpening && !lock(&self.pc).over {
@@ -460,7 +460,7 @@ impl Test {
                 age: Duration::ZERO,
                 moving: Some(Duration::from_millis(10)),
                 encoder: [Encoder::Works; 3],
-                open_time: Duration::ZERO,
+                open_time: [Duration::ZERO; 3],
                 close_time: Duration::ZERO,
                 encode_time: Duration::ZERO,
                 unplugged: false,
@@ -763,7 +763,7 @@ fn a_picture_comes_within_three_connections_wherever_one_encoder_works() {
                 {
                     let mut pc = t.pc();
                     pc.encoder = kinds;
-                    pc.open_time = Duration::from_millis(200);
+                    pc.open_time = [Duration::from_millis(200); 3];
                     // Only the first picture of a desktop that stands still.
                     pc.moving = None;
                     if !wgc_works {
@@ -788,6 +788,85 @@ fn a_picture_comes_within_three_connections_wherever_one_encoder_works() {
         bad.len(),
         bad.join("\n")
     );
+}
+
+#[test]
+fn hardware_that_opens_slowly_is_used_if_the_viewer_can_wait_for_it() {
+    // The stream ends when nothing moves for this long at first.
+    let in_time = CHECK * STUCK_AT_FIRST;
+    let mut runs = Vec::new();
+    for ms in [1100, 2600, 3300, 3600, 4500, 5500] {
+        for codec in [H265, H264] {
+            runs.push(std::thread::spawn(move || {
+                let mut t = Test::new();
+                (t.codec, t.fallback) = (codec, (codec == H265).then_some(H264));
+                let slow = Duration::from_millis(ms);
+                t.pc().open_time = [slow, slow, Duration::from_millis(100)];
+                let needed = connections_until_a_picture(&t);
+                let tried = t.encoders();
+                let hardware = needed == Some(1) && tried == [(codec, false)];
+                let good = needed.is_some() && (hardware || slow > in_time);
+                (!good).then(|| format!("{codec:?} in {ms} ms: {needed:?}, {tried:?}"))
+            }));
+        }
+    }
+    let bad: Vec<String> = runs.into_iter().filter_map(|r| r.join().unwrap()).collect();
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+#[test]
+fn opening_slowly_is_not_the_same_as_giving_no_picture() {
+    // The encoder is opened anew while there is a picture for it, which it gets at once. The
+    // viewer leaves before anything can come out.
+    let mut t = Test::new();
+    t.fps = 20;
+    let stream = t.start();
+    t.viewer.wait_for_frames(3);
+    t.pc().open_time[1] = Duration::from_millis(1300);
+    t.pc().encoder[1] = Encoder::Silent;
+    stream.set_fps(100);
+    wait_until("the new encoder", || t.pc().encoders.len() == 2);
+    let before = t.pc().inside.len();
+    wait_until("a picture in it", || t.pc().inside.len() > before);
+    std::thread::sleep(Duration::from_millis(60));
+    drop(stream);
+    let _stream = t.start();
+    wait_until("the next stream", || t.encoders().len() == 3);
+    assert_eq!(t.encoders()[2], (H264, false));
+}
+
+#[test]
+fn a_stream_that_opens_the_screen_again_may_return_to_the_better_encoder() {
+    let (hardware, software) = ((H264, false), (H264, true));
+    // One that breaks after its first picture gets a second try.
+    for (broken, tries) in [(Encoder::WontOpen, 1), (Encoder::Breaks, 2)] {
+        let t = Test::new();
+        t.pc().encoder = software_works_and_hardware(broken);
+        let stream = t.start();
+        let in_software = || {
+            let stats = stream.stats();
+            !stats.hardware && stats.backend == "made up"
+        };
+        wait_until("software", in_software);
+        t.viewer.wait_for_frames(3);
+        t.pc().encoder = [Encoder::Works; 3];
+        // Returns the encoder that is opened for the new screen.
+        let new_screen = || {
+            let before = t.encoders().len();
+            t.pc().lost = true;
+            wait_until("a new encoder", || t.encoders().len() > before);
+            t.viewer.wait_for_frames(3);
+            assert_eq!(t.encoders().len(), before + 1);
+            t.encoders()[before]
+        };
+        assert_eq!(t.encoders().len(), tries + 1);
+        assert_eq!(new_screen(), software, "too soon after {broken:?}");
+        t.pc().later = Duration::from_secs(300);
+        t.viewer.wait_for_frames(10);
+        assert_eq!(t.encoders().len(), tries + 2, "never in a running picture");
+        assert_eq!(new_screen(), hardware);
+        assert!(stream.stats().hardware);
+    }
 }
 
 #[test]
@@ -889,7 +968,7 @@ fn a_silent_encoder_costs_a_client_one_connection_at_most() {
             let mut t = Test::new();
             t.codec = codec;
             t.fallback = (codec == H265).then_some(H264);
-            t.pc().open_time = Duration::from_millis(300);
+            t.pc().open_time = [Duration::from_millis(300); 3];
             if !moving {
                 t.pc().moving = None;
             }

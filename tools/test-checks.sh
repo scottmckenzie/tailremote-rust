@@ -6,7 +6,7 @@
 # At least this many tests must run in each program, skipped ones included. An empty run must not
 # pass. A program that is not listed still runs, but nothing says how many tests it must have. These
 # are the counts of a Windows build with `net/fake`; tests for Linux only are not in them.
-declare -A expected=([net]=55 [routes]=33 [session]=34 [protocol]=16 [tailremote]=24 [win]=101)
+declare -A expected=([net]=55 [routes]=33 [session]=34 [protocol]=16 [tailremote]=24 [win]=104)
 declare -A found=()
 total=0
 
