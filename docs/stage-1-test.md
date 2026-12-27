@@ -19,7 +19,9 @@ You need:
 - the new `tailremote.exe`, and the file `click-latency.js` (in the project folder `tools`) on the
   viewer;
 - the original TailRemote installed on the PC;
-- a game that can run in borderless window mode;
+- a game that can run in borderless window mode and holds at least 120 frames per second on your PC
+  (vertical sync off, or lower settings). Take a single-player game or one without anti-cheat: the
+  viewer's mouse sends input to it by software;
 - your WireGuard connection, for one step.
 
 | Part | Time (all are guesses) |
@@ -33,7 +35,7 @@ You need:
 | WireGuard and everyday checks (steps 5.4, 5.5) | 20 min |
 | Clean up (step 7) | 2 min |
 
-**Short of time?** Do steps 2 to 4, then 5.2, then 5.3, and skip the rest. The self-test alone
+**Short of time?** Do steps 2 to 4, then 5.2, 5.3, 7 and 8, and skip the rest. The self-test alone
 already helps.
 
 At the end you send back up to three text files (step 8).
@@ -42,6 +44,11 @@ Set up once, before you begin:
 
 - Set the PC's main display to 2560×1440 at 120 Hz, or as near as it can. Turn **HDR off**.
 - Set Windows so that the PC does not sleep or lock during the test.
+- On the viewer, use a display with **120 Hz or more** for the whole test, with the browser on it when
+  a page loads. The program sends only as many frames per second as the slower side takes: the
+  **expected fps** is 120, or 90 or 60 if the PC's or the viewer's display is that slow (below
+  110 Hz counts as 90, below 82 Hz as 60; above 120 Hz still 120). If the viewer has no 120 Hz
+  display, write down its refresh rate.
 
 ## 2. Put it on the PC
 
@@ -75,7 +82,7 @@ Set up once, before you begin:
    ```
 
    Expected: one line, `TailRemote Rust test`, `Allow`, `True`. A `Block` line wins over the allow
-   rule. Remove it with:
+   rule. Remove it with the command below (it prints nothing; then run the check again):
 
    ```powershell
    Get-NetFirewallApplicationFilter -Program "C:\tailremote-test\tailremote.exe" | Get-NetFirewallRule | Where-Object Action -eq Block | Remove-NetFirewallRule
@@ -88,7 +95,8 @@ report that; do not change Windows security settings for this test.
 
 ## 3. Self-test first
 
-1. Close games and other programs that use the graphics card.
+1. Save your work and close your documents: the self-test drives a hardware encoder that has never
+   run. Close games and other programs that use the graphics card.
 2. In the first (normal) PowerShell window:
 
    ```powershell
@@ -146,6 +154,9 @@ The report is also in selftest-report.txt beside the program.
 
    Expected: you see the PC's screen, and the mouse works.
 
+   Keep a second, empty tab open in the viewer's browser all the time. If you close the only tab,
+   the browser quits and its login goes with it.
+
    A link works **once**. The same browser can reload the page, or open
    `http://<address>:7445/` again without the code, while the program runs. After a restart of the
    program, or of the browser, restart the program and use the new link.
@@ -161,13 +172,14 @@ The report is also in selftest-report.txt beside the program.
 
    - **`H264 Encoder MFT` is the software encoder.** Figures from it **do not count**. Note it,
      close the browser tab, wait five minutes with the program still running, and open the page
-     again. If it still says so, send the report (step 8).
+     again. If it still says so, **skip the measurements** (step 5), clean up and send the report.
    - Any other name is your graphics card. Good.
 
    A low `fps` while nothing moves on the screen is normal.
 
 4. To stop: **close the browser tab first**, wait until the program shows a line with
-   `session ... ended` (up to 15 seconds), then press **Ctrl+C** in PowerShell.
+   `session ... ended` (up to 15 seconds), then press **Ctrl+C** in PowerShell. Expected: the
+   PowerShell prompt comes back.
 
 **Reasons for a failure are in the program's window on the PC**, at the end of the `ended` line
 after `last problem:`. The web page only shows general texts such as "Connection lost."
@@ -189,11 +201,12 @@ The figures cover everything from connecting to closing, so a menu, a loading sc
 in that time would distort them.
 
 1. Run `.\tailremote.exe --capture wgc`.
-2. Start your game in borderless mode and get into a scene that moves.
-3. Only then open the new link on the viewer, and play for one minute.
-4. Close the viewer's tab **while the game still runs**, before you go to a menu or the desktop.
-5. Wait for the `ended` line and press Ctrl+C.
-6. Do the same with `.\tailremote.exe --capture dxgi`.
+2. Type the new link into the viewer's address bar, but do not press Enter yet.
+3. Start your game in borderless mode and get into a scene that moves.
+4. Only then press Enter on the viewer (the picture appears), and play for one minute.
+5. Close the viewer's tab **while the game still runs**, before you go to a menu or the desktop.
+6. Wait for the `ended` line and press Ctrl+C.
+7. Do the same with `.\tailremote.exe --capture dxgi`, in the same scene.
 
 In the two `ended` lines, check that they say `capture wgc` and `capture dxgi`. Compare `total`: it
 has three numbers, take the **middle** one (p95). The lower one wins. Below, replace `wgc` with
@@ -205,14 +218,20 @@ The figures cover everything from connecting to closing. A pause in between (a m
 screen, the desktop) spoils them: then repeat the run.
 
 1. Run `.\tailremote.exe --capture wgc`.
-2. Start the game in borderless mode and get into a scene that moves.
-3. Only then open the link on the viewer, and play for **10 minutes** without a pause.
-4. Close the viewer's tab **while the game still runs**, before you go to a menu or the desktop.
-5. Wait for the `ended` line and press Ctrl+C.
+2. Type the new link into the viewer's address bar, but do not press Enter yet.
+3. Start the game in borderless mode and get into a scene that moves.
+4. Only then press Enter on the viewer (the picture appears), and play for **10 minutes** without a
+   pause. Note what the game's own frame counter shows.
+5. Close the viewer's tab **while the game still runs**, before you go to a menu or the desktop.
+6. Wait for the `ended` line and press Ctrl+C.
 
-The pass marks, for orientation: the `fps` after `last interval:` stays near 120 (or your display's
-refresh rate) while the game moves, and the middle number of `total` is 10 ms or less. Report it
-either way.
+The run counts if the `ended` line shows `whole session of` about 600 s, an `encoder` other than
+`H264 Encoder MFT`, and no `last problem:`. Two `ended` lines for one run mean that the connection
+dropped and came back: repeat it.
+
+The pass marks, for orientation: in the running lines, the `fps` after `last interval:` stays near the
+expected fps (step 1) while the game moves, and the middle number of `total` is 10 ms or less. Report
+it either way, with the game's frame counter: the program cannot send more frames than the game makes.
 
 ### 5.3 Click delay, new program against the original
 
@@ -229,8 +248,8 @@ This measures the time from a click to the changed picture on the viewer.
 Prepare:
 
 1. Start the original TailRemote. In PowerShell, run `.\tailremote.exe --capture wgc`.
-2. Connect once to each, one after the other, to see that both work. Close each tab again. Keep the
-   two addresses.
+2. Connect once to each, one after the other. Expected: both show the PC's screen. Close each tab
+   again (not the empty one). Keep the two addresses.
 3. In a **second** PowerShell window on the PC:
 
    ```powershell
@@ -266,15 +285,16 @@ it. The pass mark is that the middle delay (`p50`) of the new program is at most
 that of the original.
 
 When you are done, press **Esc** on the PC to close the flash window (if nothing happens, click
-once first). Then stop the program with Ctrl+C.
+once first). Then stop the program with Ctrl+C. Expected: the window is gone and the prompt is back.
 
 ### 5.4 WireGuard
 
 1. Take the viewer out of your home network, and connect WireGuard. The firewall rule only lets in
    addresses that start with `10.`, `192.168.`, or `172.16.` to `172.31.`, so the viewer's
    WireGuard address must be one of these.
-2. Start a game on the PC, run `.\tailremote.exe --capture wgc`, and open the link with the address
-   of the PC that you can reach through WireGuard.
+2. Run `.\tailremote.exe --capture wgc`. Type the link with the address of the PC that you can reach
+   through WireGuard into the viewer's address bar, start a game, then press Enter.
+   Expected: the picture appears and the mouse works.
 3. Play for 2 minutes. Close the tab, wait for the `ended` line, press Ctrl+C.
 
 This only checks that it works. The pass marks above are for the home network.
@@ -290,7 +310,7 @@ results at the end of `click-delay.txt`.
 | Turn the viewer's Wi-Fi off for 10 seconds, then on | The picture comes back (give it half a minute) |
 | Leave the desktop idle for 2 minutes, then move a window | The picture is there and moves |
 
-Then close the tab and stop the program with Ctrl+C.
+Then close the tab, wait for the `ended` line and stop the program with Ctrl+C.
 
 ## 6. If something goes wrong
 
@@ -300,7 +320,7 @@ Then close the tab and stop the program with Ctrl+C.
 | The page asks for an access token | The link was used already, or the program or browser was restarted | Restart the program, use the new link |
 | `Port 7445 is already in use` | The program is already running | Close the other PowerShell window or press Ctrl+C there |
 | "Couldn't connect" or "Connection lost" | A general text | Read `last problem:` in the program's window; send the report |
-| `encoder H264 Encoder MFT` | Software encoder; figures do not count | Note it, reconnect after five minutes, send the report |
+| `encoder H264 Encoder MFT` | Software encoder; figures do not count | Note it, reconnect after five minutes; if it stays, skip step 5 and send the report |
 | Black screen for a moment, "Display driver stopped responding and has recovered", or `The graphics driver stopped working` | A graphics driver crash | Press Ctrl+C, **wait one minute**, start again. If it happens again, stop and send the reports |
 | The PC or the program freezes | A serious fault | Restart the PC, send the reports, do not go on |
 | The mouse from the viewer does nothing in one window | That window probably runs as administrator | Close it or use another one |
@@ -308,7 +328,7 @@ Then close the tab and stop the program with Ctrl+C.
 | `click-latency: the centre of the picture is neither black nor white` | The flash window is not in front, or the page shows another display | Fix that and run it again |
 | `click-latency: the picture did not change after 5 clicks` | The clicks do not reach the flash window | Check the connection and that the flash window is in front; do not touch the PC's mouse |
 | Another `click-latency:` message | It says what is wrong | Do what it says |
-| Any other error text in the program's window | | Copy the text, send it with the reports |
+| Any other error text in the program's window | | Copy only the error lines, never the lines with the links; send them with the reports |
 
 ## 7. Clean up
 
@@ -319,6 +339,8 @@ Then close the tab and stop the program with Ctrl+C.
    ```powershell
    Remove-NetFirewallRule -DisplayName "TailRemote Rust test"
    ```
+
+   Expected: nothing is printed.
 
 4. Delete the folder `C:\tailremote-test` (close PowerShell windows that are in it first).
 
@@ -331,7 +353,9 @@ Then close the tab and stop the program with Ctrl+C.
 | `click-delay.txt` | On the viewer, made by you | Click delays in milliseconds and counts, plus what you wrote yourself |
 
 Read them before you send them. Do **not** send screenshots or copies of the program's window: it
-shows your addresses and the link.
+shows your addresses and the link. Error lines without links are fine (step 6).
 
-Also say in a few words: which capture method won, whether the game felt different between the two
-programs, and anything that went wrong.
+Also say in a few words: the viewer's browser and refresh rate, cable or Wi-Fi (for both devices),
+the game and its frame counter, the PC's resolution and refresh rate if not 1440p at 120 Hz, which
+capture method won, whether the game felt different between the two programs, and anything that went
+wrong.
