@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { findChrome } from '../tools/chrome.mjs';
+import { spawnSync } from 'node:child_process';
+import { userInfo } from 'node:os';
+import { findChrome, stopChild } from '../tools/chrome.mjs';
 import {
-  redactor, findLink, targets, aim, judgeSize, judgePointer, judgeClicks, judgeSession,
+  redactor, findLink, targets, aim, laidOut, judgeSize, judgePointer, judgeClicks, judgeSession,
   runRound, startProcess,
-} from '../tools/windows-chrome.mjs';
+} from '../tools/windows-chrome-round.mjs';
 
 // The logic of tools/windows-chrome.mjs, with stand-ins for Windows, the program and Chrome.
 const TOKEN = 'Zm9vYmFyLXRva2VuLTEyMw';
@@ -18,6 +20,7 @@ A link works once. Restarting tailremote gives a new one.
 const ENDED = (capture, encoder = 'H264 Encoder MFT') =>
   `    12.0s session ab12 ended, whole session of 9.0 s, 120 frames: 13.3 fps, dropped 0, ` +
   `estimate 9.0 Mbps, codec H264, encoder ${encoder}, capture ${capture}`;
+const EXPECTED = 'this graphics card has no video support, so it cannot encode in hardware';
 const CLICKS = { count: 100, missed: 0, p50: 40, p95: 60, values: [] };
 
 test('Chrome: CHROME wins, then the known places of each system', () => {
@@ -99,8 +102,26 @@ test('what is judged', () => {
   assert.match(judgeSession(ENDED('dxgi'), 'wgc'), /capture wgc/);
   assert.match(judgeSession(ENDED('wgc', 'NVIDIA H.264 Encoder MFT'), 'wgc'), /software/);
   assert.match(judgeSession(undefined, 'wgc'), /no line/);
-  assert.equal(judgeSession(`${ENDED('wgc')}, last problem: x`, 'wgc'), null);
+  assert.equal(judgeSession(`${ENDED('wgc')}, last problem: ${EXPECTED}`, 'wgc'), null);
+  assert.match(judgeSession(`${ENDED('wgc')}, last problem: encoder lost`, 'wgc'), /encoder lost/);
+  assert.match(judgeSession(`${ENDED('wgc')}, last problem: ${EXPECTED} and more`, 'wgc'), /and more/);
 });
+
+test('the box of the picture counts only once the page has sized it', () => {
+  const stage = { left: 0, top: 0, width: 1024, height: 768 };
+  const video = (width, height, left = 0, top = 0) => ({ left, top, width, height });
+  const size = { videoWidth: 640, videoHeight: 360 };
+  assert.equal(laidOut({ stage, screen: video(1024, 576, 0, 96), ...size }), true);
+  // Before the page has sized it, and as the style sheet alone would have it.
+  assert.equal(laidOut({ stage, screen: video(0, 0), ...size }), false);
+  assert.equal(laidOut({ stage, screen: video(1024, 768), ...size }), false);
+  // The shape is right, but it does not reach across the stage.
+  assert.equal(laidOut({ stage, screen: video(640, 360), ...size }), false);
+});
+
+const BOX = { left: 0, top: 0, width: 1024, height: 768 };
+const boxes = (screen, stage = BOX) => ({ stage, screen, videoWidth: 1024, videoHeight: 768 });
+const UNSIZED = boxes({ left: 0, top: 0, width: 0, height: 0 });
 
 // Everything a round touches. `faults` breaks one part of it.
 function world(faults = {}) {
@@ -109,6 +130,7 @@ function world(faults = {}) {
   let pointer = { x: 512, y: 384 };
   let hostOutput = OUTPUT;
   let clock = 0;
+  let unsized = faults.unsizedFor ?? 0;
   const size = { width: 1024, height: 768 };
   const proc = (name) => ({
     output: () => (name === 'host' ? hostOutput : ''),
@@ -119,7 +141,7 @@ function world(faults = {}) {
     probe: async () => faults.probe ?? {
       videoWidth: size.width, videoHeight: size.height, readyState: 4, connectionShown: false, connectionText: '',
     },
-    frame: async () => ({ left: 0, top: 0, width: size.width, height: size.height }),
+    boxes: async () => (unsized-- > 0 ? UNSIZED : faults.boxes ?? boxes(BOX)),
     at: async () => 'div#stage (inside the stage)',
     move: async ({ x, y }) => {
       if (!faults.deaf) pointer = { x, y };
@@ -153,6 +175,12 @@ function world(faults = {}) {
     secret: () => {},
     firewall: async () => 'Domain True, Public True',
   };
+  if (faults.early) hostOutput += `${ENDED('wgc')}\n`;
+  const start = deps.startHost;
+  deps.startHost = async (method) => {
+    hostOutput = faults.early ? `${OUTPUT}${ENDED('wgc')}\n` : OUTPUT;
+    return start(method);
+  };
   return { deps, said, stopped };
 }
 
@@ -164,6 +192,8 @@ test('a good round: nothing fails, everything is stopped', async () => {
   assert.match(all, /first picture/);
   assert.match(all, /"count":100/);
   assert.match(all, /session ab12 ended/);
+  assert.doesNotMatch(all, /the host printed/);
+  assert.match(all, /^round wgc done: 0 failed$/m);
 });
 
 test('each thing that is judged fails the round, which still stops everything', async () => {
@@ -180,6 +210,10 @@ test('each thing that is judged fails the round, which still stops everything', 
     [{ open: 'net::ERR_CONNECTION_TIMED_OUT' }, /ERR_CONNECTION_TIMED_OUT/],
     [{ exits: 'host' }, /ended by itself/],
     [{ exits: 'flash' }, /flash window ended/],
+    [{ early: true }, /ended before the page was closed/],
+    [{ ended: `${ENDED('wgc')}, last problem: encoder lost` }, /encoder lost/],
+    [{ boxes: UNSIZED }, /never sized.*"width":0/],
+    [{ boxes: boxes({ ...BOX, width: 4, height: 3 }, { ...BOX, width: 4, height: 3 }) }, /edge of the screen.*"width":4/],
   ];
   for (const [faults, message] of cases) {
     const { deps, said, stopped } = world(faults);
@@ -194,6 +228,12 @@ test('each thing that is judged fails the round, which still stops everything', 
   assert.deepEqual(stopped.sort(), ['browser', 'flash', 'host']);
   assert.match(said.join('\n'), /Connecting/);
   assert.match(said.join('\n'), /Firewall/);
+});
+
+test('the box is waited for, not read once: the page sizes it after the video has its size', async () => {
+  const { deps, said } = world({ unsizedFor: 5 });
+  assert.deepEqual(await runRound('wgc', deps), []);
+  assert.match(said.join('\n'), /mouse to 102,77[^]*mouse to 921,690[^]*mouse to 512,384/);
 });
 
 test('the page that takes this machine for its own is named', async () => {
@@ -217,4 +257,44 @@ test('a real process is read while it runs and is gone after stop', async () => 
   await proc.stop();
   assert.notEqual(proc.exited(), null);
   await assert.rejects(startProcess('/nonexistent/program', []), /cannot start/);
+});
+
+test('stopping a process gives up on one that will not end', async () => {
+  const signals = [];
+  const stuck = { exitCode: null, signalCode: null, kill: (s) => signals.push(s ?? 'SIGTERM'), once: () => {}, off: () => {} };
+  assert.equal(await stopChild(stuck, 20), false);
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+  assert.equal(await stopChild({ ...stuck, exitCode: 0 }, 20), true);
+});
+
+// The command itself, on Linux, where there is no PowerShell: each round fails at its first step.
+const command = (args, more = []) =>
+  spawnSync(process.execPath, [...more, 'tools/windows-chrome.mjs', ...args], {
+    cwd: new URL('..', import.meta.url),
+    env: { ...process.env, CHROME: 'no-chrome' },
+    encoding: 'utf8',
+    timeout: 30000,
+  });
+const notLinux = process.platform === 'win32';
+const root = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
+
+test('the command runs both rounds and says so', { skip: notLinux }, () => {
+  const run = command([process.execPath]);
+  const out = run.stdout + run.stderr;
+  assert.equal(run.status, 1, out);
+  assert.match(out, /^round wgc done: 1 failed$/m);
+  assert.match(out, /^round dxgi done: 1 failed$/m);
+  assert.match(out, /PowerShell/);
+});
+
+test('an error that nothing catches is filtered like all other output', { skip: notLinux }, () => {
+  // Throws from an event, once the command has its handlers in place.
+  const throwing = `process.on('newListener', (name) => { if (name === 'uncaughtException') process.nextTick(() => {
+    throw new Error('boom in ' + process.cwd() + '/x by ' + process.env.HOME + ' token=' + 'abcdef'.repeat(2)); }); });`;
+  const run = command([process.execPath], ['--import', `data:text/javascript,${encodeURIComponent(throwing)}`]);
+  const out = run.stdout + run.stderr;
+  assert.equal(run.status, 1, out);
+  assert.match(out, /FAIL windows-chrome:.*boom in <hidden>/);
+  assert.ok(!out.includes(root) && !out.includes(process.env.HOME) && !out.includes('abcdefabcdef'), out);
+  assert.ok(!out.toLowerCase().includes(userInfo().username.toLowerCase()), out);
 });

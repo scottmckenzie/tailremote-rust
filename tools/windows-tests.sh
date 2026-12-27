@@ -9,6 +9,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
+# The cache holds target/: a program from an earlier run must not be tested, here or by a later
+# step, when this build fails.
+rm -f target/quick/tailremote.exe
 
 # shellcheck source=tools/test-checks.sh
 . tools/test-checks.sh

@@ -20,6 +20,30 @@ export function findChrome({
 }
 
 /**
+ * Ends a child process and waits for that: after `grace` ms by force, and after as long again
+ * not at all. False when it is still there.
+ */
+export function stopChild(child, grace) {
+  const ended = () => child.exitCode !== null || child.signalCode !== null;
+  if (ended()) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let force;
+    let giveUp;
+    const done = (gone) => {
+      clearTimeout(force);
+      clearTimeout(giveUp);
+      child.off('exit', onExit);
+      resolve(gone);
+    };
+    const onExit = () => done(true);
+    child.once('exit', onExit);
+    child.kill();
+    force = setTimeout(() => child.kill('SIGKILL'), grace);
+    giveUp = setTimeout(() => done(false), 2 * grace);
+  });
+}
+
+/**
  * A Chrome with a profile folder of its own. Call `stop` however `start` ended: it ends the
  * process and removes the folder.
  */
@@ -133,20 +157,10 @@ export function newChrome(chrome) {
     } catch {}
     if (child && child.exitCode === null) {
       // On Windows a signal ends only the first process, and the others keep the profile open.
-      if (process.platform === 'win32') spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' });
-      child.kill('SIGTERM');
-      await new Promise((r) => {
-        const t = setTimeout(() => {
-          child.kill('SIGKILL');
-          r();
-        }, 3000);
-        const done = () => {
-          clearTimeout(t);
-          r();
-        };
-        child.on('exit', done);
-        if (child.exitCode !== null) done();
-      });
+      if (process.platform === 'win32') {
+        spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore', timeout: 10000 });
+      }
+      await stopChild(child, 3000);
     }
     rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
