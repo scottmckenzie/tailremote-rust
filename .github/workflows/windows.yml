@@ -133,11 +133,19 @@ jobs:
       - name: The whole way with Chrome
         if: ${{ !cancelled() }}
         run: |
+          # The same file from the first check to the upload.
+          program=target/release/tailremote.exe
+          tested() { sha=$(sha256sum <$program) && size=$(stat -c %s $program) && echo "$size bytes, SHA-256 ${sha%% *}"; }
+          before=$(tested)
+          echo "release program before the tests: $before"
           selftest=0
           tools/windows-tests.sh --selftest target/release/tailremote.exe || selftest=$?
           node tools/windows-chrome.mjs target/release/tailremote.exe 2>&1 | tee windows-chrome-output.txt
           # A step that ran nothing must not pass.
           for method in wgc dxgi; do grep -q "^round $method done: " windows-chrome-output.txt; done
+          after=$(tested)
+          echo "release program after the tests: $after"
+          [ "$after" = "$before" ]
           [ "$selftest" -eq 0 ]
         timeout-minutes: 15
       - name: Keep the self-test report
@@ -152,4 +160,14 @@ jobs:
             selftest-release-output.txt
             windows-chrome-output.txt
           if-no-files-found: warn
+          retention-days: 30
+      # For the user: the very file that passed everything above. It is the build of this
+      # machine, not the cross-built program whose size tools/size.sh checks.
+      - name: Keep the tested program
+        if: ${{ success() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tailremote-windows-tested
+          path: target/release/tailremote.exe
+          if-no-files-found: error
           retention-days: 30

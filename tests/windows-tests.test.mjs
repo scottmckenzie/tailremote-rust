@@ -57,6 +57,8 @@ test('the self-test of a given build is judged and named, and nothing else runs'
   assert.equal(status, 0, out);
   assert.match(out, /^PASS selftest \(release build\): /m);
   assert.match(out, /---- selftest \(release build\): exit code 1 /);
+  // The last line must not sound as if the tests had run.
+  assert.match(out, /\nwindows-tests: only the self-test of the release build ran: ok\n$/);
   assert.doesNotMatch(out, /cargo|rustc|test programs/);
   assert.equal(files['selftest-release-report.txt'], REPORT);
   assert.equal(files['selftest-release-output.txt'], REPORT);
@@ -81,7 +83,7 @@ test('it fails by the same rules', { skip }, () => {
 });
 
 test('an argument it does not know is refused', { skip }, () => {
-  for (const args of [['--selftest'], ['--all']]) {
+  for (const args of [['--selftest'], ['--all'], ['--selftest', '']]) {
     const { status, out, files } = run(REPORT, args);
     assert.equal(status, 2, out);
     assert.equal(files['target/quick/tailremote.exe'], 'quick');

@@ -12,7 +12,7 @@
 # selftest-release-output.txt.
 set -euo pipefail
 given=
-if [ $# -eq 2 ] && [ "$1" = --selftest ]; then
+if [ $# -eq 2 ] && [ "$1" = --selftest ] && [ -n "$2" ]; then
     given=$2
 elif [ $# -ne 0 ]; then
     echo "Usage: tools/windows-tests.sh [--selftest <tailremote.exe>]" >&2
@@ -58,41 +58,41 @@ run_tests() {
     [ "$host" = x86_64-pc-windows-msvc ] || {
         echo "windows-tests: this is for x86_64-pc-windows-msvc, the host is '$host'" >&2
         exit 1
-}
-
-# The native target is the host, so no --target: then the build scripts and the program are built
-# once, with the flags of .cargo/config.toml (C runtime linked in).
-cargo test --workspace --locked --features net/fake --profile quick --no-run 2>&1 |
-    tee "$work/build.txt"
-mapfile -t programs < <(tr -d '\r' <"$work/build.txt" | sed -n 's/^ *Executable .* (\(.*\))$/\1/p')
-[ "${#programs[@]}" -gt 0 ] || {
-    echo "windows-tests: the build made no test programs" >&2
-    exit 1
-}
-echo "windows-tests: built ${#programs[@]} test programs"
-
-# One program after the other, so that a crash or a hang in one does not hide the rest.
-for exe in "${programs[@]}"; do
-    exe=${exe//\\//}
-    name=$(basename "$exe" .exe)
-    name=${name%-*}
-    out=$work/$name.txt
-    run_program "$out" "$limit" "$exe"
-    check_program "$name" "$out" "$code" "$seconds" "$limit" || {
-        failed=1
-        show "$out"
     }
-    # Real Windows can do every test, so one that is left out hides something.
-    if [ -n "$(skipped_tests "$out")" ]; then
-        echo "FAIL $name: no test may be skipped on real Windows"
-        failed=1
-    fi
-    # Figures of tests that pass: how often the flash window's first paint was lost, and how
-    # fast the way from the screen to the encoded frame is.
-    grep -aE 'flash starts|video chain|duplication, ' "$out" || true
-done
-check_all_found || failed=1
-echo "$total tests passed in all"
+
+    # The native target is the host, so no --target: then the build scripts and the program are built
+    # once, with the flags of .cargo/config.toml (C runtime linked in).
+    cargo test --workspace --locked --features net/fake --profile quick --no-run 2>&1 |
+        tee "$work/build.txt"
+    mapfile -t programs < <(tr -d '\r' <"$work/build.txt" | sed -n 's/^ *Executable .* (\(.*\))$/\1/p')
+    [ "${#programs[@]}" -gt 0 ] || {
+        echo "windows-tests: the build made no test programs" >&2
+        exit 1
+    }
+    echo "windows-tests: built ${#programs[@]} test programs"
+
+    # One program after the other, so that a crash or a hang in one does not hide the rest.
+    for exe in "${programs[@]}"; do
+        exe=${exe//\\//}
+        name=$(basename "$exe" .exe)
+        name=${name%-*}
+        out=$work/$name.txt
+        run_program "$out" "$limit" "$exe"
+        check_program "$name" "$out" "$code" "$seconds" "$limit" || {
+            failed=1
+            show "$out"
+        }
+        # Real Windows can do every test, so one that is left out hides something.
+        if [ -n "$(skipped_tests "$out")" ]; then
+            echo "FAIL $name: no test may be skipped on real Windows"
+            failed=1
+        fi
+        # Figures of tests that pass: how often the flash window's first paint was lost, and how
+        # fast the way from the screen to the encoded frame is.
+        grep -aE 'flash starts|video chain|duplication, ' "$out" || true
+    done
+    check_all_found || failed=1
+    echo "$total tests passed in all"
 }
 
 if [ -z "$given" ]; then
@@ -141,4 +141,8 @@ else
 fi
 
 [ "$failed" -eq 0 ] || exit 1
-echo "windows-tests: ok"
+if [ -z "$given" ]; then
+    echo "windows-tests: ok"
+else
+    echo "windows-tests: only the self-test of the $build ran: ok"
+fi
