@@ -175,8 +175,8 @@ The report is also in selftest-report.txt beside the program.
      again. If it still says so, **skip the measurements** (step 5), clean up and send the report.
    - Any other name is your graphics card. Good.
 
-   After the name stands how many pictures the encoder may work on at the same time, 1 or 2. Both are
-   fine: the program tries out what is faster.
+   After the name stands how many pictures the encoder may have at the same time: 1 or 2, rarely more.
+   All of that is fine: the program tries out what is faster.
 
    A low `fps` while nothing moves on the screen is normal.
 

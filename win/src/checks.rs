@@ -93,10 +93,11 @@ impl Losses {
             return wait(left, times, why);
         }
         let times = self.known.lost_lately(now);
-        match closed.iter().max() {
+        // One stays in the list after its time for as long as the driver does not answer.
+        match closed.iter().filter(|until| **until > now).max() {
             Some(until) if times > 0 && times + closed.len() >= MOST_LOST => {
                 let why = "what was closed last can still make it do so";
-                wait(until.saturating_duration_since(now), times, why)
+                wait(*until - now, times, why)
             }
             _ => Next::Start,
         }

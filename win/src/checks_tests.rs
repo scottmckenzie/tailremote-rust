@@ -45,6 +45,8 @@ impl System for Pc {
     }
 
     fn sleep(&self, time: Duration) {
+        // Whoever waits for nothing may do so again and again, with a line in the report each time.
+        assert!(!time.is_zero(), "a wait of no time");
         lock(&self.0).slept.push(time);
         self.pass(time);
     }
@@ -707,6 +709,32 @@ fn a_driver_that_does_not_answer_does_not_stop_the_report() {
     assert!(text.contains("FAIL 7: not finished"), "{text}");
     // It is waited for once for each device.
     assert!(started.elapsed() < PATIENCE, "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_closed_device_is_waited_for_once_although_the_driver_does_not_answer() {
+    let (text, pc) = report(|report, pc| {
+        for name in ["1", "2"] {
+            try_one(report, pc, name, None, Kill::Working);
+        }
+        let (sender, devices) = mpsc::channel();
+        let its = pc.clone();
+        report.check("3", None, PATIENCE, move |log| {
+            let _ = sender.send(log.device(|| its.make())?);
+            Ok("well")
+        });
+        lock(&pc.0).silent.push(devices.recv().unwrap());
+        // It could be the third, but not any more after its time.
+        for name in ["4", "5"] {
+            try_one(report, pc, name, None, Kill::Nothing);
+        }
+        report.close("end");
+    });
+    // Before the fifth because of the fourth.
+    assert_eq!(pc.slept(), [5, 5], "{text}");
+    for name in ["3", "4", "5"] {
+        assert!(text.contains(&format!("PASS {name}: well")), "{text}");
+    }
 }
 
 /// Checks in any order, of any encoder, on two cards, with everything that can happen.

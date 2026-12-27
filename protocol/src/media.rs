@@ -50,7 +50,8 @@ pub struct StreamSettings {
 #[derive(Clone, Default)]
 pub struct VideoStats {
     pub backend: String,
-    /// How many pictures the encoder may work on at the same time. 0: not known.
+    /// How many pictures the encoder may have at the same time. 0: not known. One or two, and more
+    /// while it seems to give a picture only when it gets the next.
     pub at_once: usize,
     pub hardware: bool,
     pub capture: String,

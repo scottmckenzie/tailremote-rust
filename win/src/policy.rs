@@ -814,13 +814,21 @@ impl Pace {
 /// The times are from the moment when the picture's turn came until it is encoded. That includes
 /// the conversion of its colours, for which the graphics card may let it wait as well.
 ///
-/// An encoder may also hold a picture back until it gets the next, so after a pause it gets one
-/// more, whatever else is known.
+/// An encoder may also hold a picture back until it gets the next. So when none has come for
+/// `HELD_BACK`, it may have one more, whatever else is known. But that can also have been just a
+/// slow picture, such as the first one, and while it always has two nobody sees how long one takes
+/// alone. So after `ENOUGH` pictures the extra one is taken away again. An encoder that does hold
+/// pictures back then stops once more, gets it again and keeps it, until it gives a picture without
+/// a newer one.
 pub struct InFlight {
     /// The oldest first.
     inside: VecDeque<Inside>,
     /// How many it may have. More than `places` while it seems to hold some back.
     limit: usize,
+    /// How many came out while it had more than `places`.
+    with_more: usize,
+    /// That was taken away once, and it has not shown since that it does not need it.
+    tried: bool,
     /// One or two, and since when.
     places: usize,
     since: Instant,
@@ -860,6 +868,8 @@ impl InFlight {
         Self {
             inside: VecDeque::new(),
             limit: 1,
+            with_more: 0,
+            tried: false,
             places: 1,
             since: now,
             rest: Duration::ZERO,
@@ -950,8 +960,13 @@ impl InFlight {
         } else {
             self.compare(took, now);
         }
-        if self.inside.is_empty() {
-            self.limit = self.places;
+        if self.inside.len() < self.places {
+            (self.limit, self.with_more, self.tried) = (self.places, 0, false);
+        } else if self.limit > self.places && !self.tried {
+            self.with_more += 1;
+            if self.with_more >= Self::ENOUGH {
+                (self.limit, self.with_more, self.tried) = (self.places, 0, true);
+            }
         }
         Some(took)
     }
@@ -2282,6 +2297,8 @@ mod tests {
         AtTheSameTime,
         /// It asks for the next one only when the last is out.
         AsksForOne,
+        /// It gives a picture only when it has the next one.
+        HoldsBack,
     }
 
     /// A stream on a clock of its own: a display with pictures, a loop that looks every
@@ -2334,7 +2351,12 @@ mod tests {
             while self.now < end {
                 self.now += ms(1);
                 while self.encoding.front().is_some_and(|(_, at)| *at <= self.now) {
+                    let held_back = self.kind == Kind::HoldsBack;
+                    if held_back && self.encoding.len() == 1 {
+                        break;
+                    }
                     let (captured, at) = self.encoding.pop_front().unwrap();
+                    let at = if held_back { self.now } else { at };
                     let before = self.inside.limit();
                     self.inside.came_out(captured, at).expect("it was inside");
                     self.changes += usize::from(self.inside.limit() != before);
@@ -2484,8 +2506,10 @@ mod tests {
 
         // Something stops for a quarter of a second. The encoder gets more meanwhile, in case it
         // holds pictures back, but no longer than that.
-        s.show(300, FAST, |i| if i == 50 { ms(250) } else { ms(14) });
-        assert!(s.inside.limit() <= 2, "{}", s.inside.limit());
+        for stop in [250, 112, 112] {
+            s.show(300, FAST, |i| ms(if i == 50 { stop } else { 14 }));
+            assert!(s.inside.limit() <= 2, "{}", s.inside.limit());
+        }
 
         // The card gets slower for good, as in a game that has just begun.
         let mut s = Stream::new(Kind::AtTheSameTime);
@@ -2502,6 +2526,40 @@ mod tests {
         s.show(7200, FAST, |i| if i < 12 { ms(16) } else { ms(9) });
         let last = s.last(20);
         assert!(last.two < 0.05, "{last:?}");
+    }
+
+    /// The first pictures after the start, or after the card has slept, take so long that the
+    /// encoder seems to hold them back.
+    #[test]
+    fn a_slow_first_picture_changes_nothing_for_long() {
+        for first in [105, 130, 250, 600] {
+            for kind in [Kind::OneByOne, Kind::AsksForOne, Kind::AtTheSameTime] {
+                let mut s = Stream::new(kind);
+                for _ in 0..3 {
+                    s.show(1200, FAST, |i| ms(if i == 0 { first } else { 10 }));
+                    let last = s.last(9);
+                    let good = match kind {
+                        Kind::AtTheSameTime => last.fps > 118.0 && last.two > 0.95,
+                        _ => last.age < us(19_900) && last.two < 0.05,
+                    };
+                    assert!(good, "{first} ms, {kind:?}: {last:?}");
+                    s.show(20, ms(150), |_| ms(25));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_encoder_that_holds_pictures_back_keeps_its_pace() {
+        for first in [5, 130] {
+            let mut s = Stream::new(Kind::HoldsBack);
+            s.show(7200, FAST, |i| ms(if i == 0 { first } else { 5 }));
+            assert!(s.last(50).fps > 119.0, "{first} ms: {:?}", s.last(50));
+            let gaps = s.out.windows(2).map(|two| two[1].0 - two[0].0);
+            let long = gaps.filter(|gap| *gap > ms(50)).count();
+            // Once it is tried whether it does so.
+            assert!(long <= 1, "{first} ms: {long} times");
+        }
     }
 
     #[test]
