@@ -383,18 +383,21 @@ impl Known {
         self.lost.push(now);
     }
 
-    /// Why no graphics device may be made now, for the viewer.
-    pub fn pause(&self, now: Instant) -> Option<String> {
+    /// When no graphics device may be made now: how many were lost, and for how long to make none.
+    pub fn too_many_lost(&self, now: Instant) -> Option<(usize, Duration)> {
         let last = self.lost.last().filter(|_| self.lost.len() >= MOST_LOST)?;
         let left = LOST_TIME.saturating_sub(now.saturating_duration_since(*last));
-        (!left.is_zero()).then(|| {
-            format!(
-                "{DEVICE_LOST} {} times within a minute. If that goes on, Windows stops the whole \
-                 PC, so there is no video for now. Try again in {} s.",
-                self.lost.len(),
-                left.as_secs_f64().ceil()
-            )
-        })
+        (!left.is_zero()).then_some((self.lost.len(), left))
+    }
+
+    /// Why no graphics device may be made now, for the viewer.
+    pub fn pause(&self, now: Instant) -> Option<String> {
+        let (times, left) = self.too_many_lost(now)?;
+        Some(format!(
+            "{DEVICE_LOST} {times} times within a minute. If that goes on, Windows stops the whole \
+             PC, so there is no video for now. Try again in {} s.",
+            left.as_secs_f64().ceil()
+        ))
     }
 
     /// Call when the device was lost while this encoder was open or being opened. True when the

@@ -6,9 +6,11 @@
 // back because a thread left behind by `finish_within` may still use COM objects.
 
 use crate::policy::without_paths;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 use windows::Win32::Foundation::FreeLibrary;
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 use windows::Win32::System::Com::{
     APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, CoGetApartmentType, CoIncrementMTAUsage,
@@ -126,10 +128,24 @@ pub(crate) fn device_lost(error: &Error) -> bool {
     )
 }
 
+/// Why the driver has given this device up, if it has. Nothing brings the device back then. A
+/// display that is gone, changed or asleep does not do that.
+pub(crate) fn removed_reason(device: &ID3D11Device) -> Option<Error> {
+    // SAFETY: a plain call on a live interface.
+    unsafe { device.GetDeviceRemovedReason() }.err()
+}
+
 /// Windows strings in fixed arrays end at the first zero.
 pub(crate) fn wide(text: &[u16]) -> String {
     let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
     String::from_utf16_lossy(&text[..end])
+}
+
+/// How many times `finish_within` has left its thread behind.
+static LEFT_BEHIND: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn left_behind() -> usize {
+    LEFT_BEHIND.load(Ordering::Relaxed)
 }
 
 /// Runs `work` on a thread of its own and waits for it no longer than `limit`. When a driver has
@@ -147,5 +163,9 @@ pub(crate) fn finish_within(
             drop(done);
         });
     // Nothing is ever sent: the wait ends when the thread drops its end.
-    started.is_ok() && finished.recv_timeout(limit) != Err(mpsc::RecvTimeoutError::Timeout)
+    if started.is_ok() && finished.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+        LEFT_BEHIND.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    started.is_ok()
 }

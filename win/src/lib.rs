@@ -1,8 +1,10 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-// Everything except `policy` and `stream` needs Windows APIs. Those two test on Linux too.
+// Everything except `policy`, `checks` and `stream` needs Windows APIs. Those three test on Linux
+// too.
 #[cfg(windows)]
 pub mod capture;
+pub mod checks;
 #[cfg(windows)]
 pub mod clock;
 #[cfg(windows)]

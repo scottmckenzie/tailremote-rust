@@ -4,27 +4,26 @@
 // has only the number, the size and the times, and everything that is converted and encoded is
 // a generated pattern.
 //
-// Threads: the caller's thread only writes the report. Every check runs on a thread of its own
-// with a time limit and is left behind when it passes that. The capture check starts one more
-// thread for the window it films.
+// Threads: see `checks`, which runs the checks and sees to it that they do not end the graphics
+// driver too often. The capture check starts one more thread for the window it films.
 
 use crate::capture::dxgi::Dxgi;
 use crate::capture::wgc::Wgc;
 use crate::capture::{Capture, Captured};
+use crate::checks::{self, CardEncoder, System, note_crashes};
 use crate::convert::{Converter, create_texture, describe, staging_texture, texture_desc};
 use crate::display::{Display, create_device, displays, find, has_video_support};
 use crate::encode::{Encoder, EncoderConfig, Trial, buffer_size};
 use crate::policy::{
-    BARS, Encoding, Method, Output, Pattern, Works, bt709, check_outputs, closing_line,
-    enough_bits, filler, percentile, without_paths,
+    BARS, EncoderKind, Encoding, Method, Output, Pattern, Works, bt709, check_outputs,
+    closing_line, enough_bits, filler, percentile, without_paths,
 };
-use crate::sys::failed;
+use crate::sys::{failed, left_behind, removed_reason};
 use protocol::media::{VideoCodec, has_parameter_sets};
-use std::fmt::{self, Display as Text};
+use std::fmt;
 use std::io::Write;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows::Wdk::System::SystemServices::RtlGetVersion;
@@ -75,16 +74,13 @@ const EXTRA: usize = 4;
 /// Call it once, at the end of the program's life: it changes how crashes are shown.
 pub fn run_selftest(report: &mut dyn Write) -> bool {
     note_crashes();
-    let mut report = Report {
-        out: report,
-        started: Instant::now(),
-    };
+    let mut report = Report::new(report, Windows);
     report.line(&format!(
         "tailremote {} selftest",
         env!("CARGO_PKG_VERSION")
     ));
     report.line(&windows_version());
-    let found = report.check("list of displays", LIST_LIMIT, list_displays);
+    let found = report.check("list of displays", None, LIST_LIMIT, list_displays);
 
     let mut captured = false;
     let mut encoders = Vec::new();
@@ -95,15 +91,19 @@ pub fn run_selftest(report: &mut dyn Write) -> bool {
             let target = target.clone();
             let result = report.check(
                 &format!("capture {} on {id}", method.as_str()),
+                None,
                 CAPTURE_LIMIT,
                 move |log| check_capture(&target, method, log),
             );
             captured |= result.is_some();
         }
         let copy = target.clone();
-        report.check(&format!("conversion on {id}"), CONVERT_LIMIT, move |log| {
-            check_conversion(&copy, log)
-        });
+        report.check(
+            &format!("conversion on {id}"),
+            None,
+            CONVERT_LIMIT,
+            move |log| check_conversion(&copy, log),
+        );
         for codec in [VideoCodec::H265, VideoCodec::H264] {
             let passed = first_that_passes(&mut report, &target, codec, false);
             encoders.push(Encoding {
@@ -122,7 +122,7 @@ pub fn run_selftest(report: &mut dyn Write) -> bool {
         first_that_passes(&mut report, &target, VideoCodec::H264, true);
     }
     let (passed, line) = closing_line(captured, &encoders);
-    report.line(&line);
+    report.close(&line);
     passed
 }
 
@@ -136,6 +136,16 @@ struct Run {
 }
 
 impl Run {
+    fn encoder(&self, target: &Target) -> CardEncoder {
+        CardEncoder {
+            card: target.card.clone(),
+            kind: EncoderKind {
+                codec: self.codec,
+                software: self.software,
+            },
+        }
+    }
+
     fn name(&self) -> String {
         let (codec, fps) = (self.codec.as_str(), self.fps);
         match (self.software, self.trial.fresh_textures) {
@@ -181,6 +191,7 @@ fn first_that_passes(
             let copy = target.clone();
             let passed = report.check(
                 &format!("{} on {}", run.name(), target.id),
+                Some(&run.encoder(target)),
                 ENCODE_LIMIT,
                 move |log| check_encoder(&copy, run, log),
             );
@@ -203,9 +214,12 @@ fn compare_buffer_sizes(report: &mut Report, target: &Target, run: Run, bits: &E
         target.id
     );
     let copy = target.clone();
-    let bytes = report.run(&name, ENCODE_LIMIT, move |log| {
+    let encoder = run.encoder(target);
+    let Some(bytes) = report.run(&name, Some(&encoder), ENCODE_LIMIT, move |log| {
         check_encoder(&copy, other, log)
-    });
+    }) else {
+        return;
+    };
     report.line(&format!("MEASURED {name}:"));
     let size = buffer_size(BITRATE, false);
     report.line(&format!(
@@ -217,121 +231,30 @@ fn compare_buffer_sizes(report: &mut Report, target: &Target, run: Run, bits: &E
     report.line(&format!("  {size:8} (half a second in bytes): {bytes}"));
 }
 
-/// Crashes on any thread that are not in the report yet.
-static CRASHES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// This PC, for the checks.
+#[derive(Clone)]
+struct Windows;
 
-/// Collects crashes for the report. Replaces the usual message, which has a path of the PC that
-/// this program was built on.
-fn note_crashes() {
-    std::panic::set_hook(Box::new(|info| {
-        let place = info.location().map_or(String::new(), |l| {
-            let file = l.file().rsplit(['/', '\\']).next().unwrap_or_default();
-            format!(" at {file}:{}", l.line())
-        });
-        let text = without_paths(info.payload_as_str().unwrap_or("no reason given"));
-        let thread = std::thread::current();
-        let thread = thread.name().unwrap_or("unnamed");
-        let crash = format!("thread \"{thread}\" crashed{place}: {text}");
-        // For the case that the thread that writes the report is the one that crashed. Not
-        // `eprintln`, which crashes itself when there is no console.
-        let _ = writeln!(std::io::stderr(), "{crash}");
-        CRASHES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(crash);
-    }));
-}
+type Report<'a> = checks::Report<'a, Windows>;
+type Log<T> = checks::Log<T, Windows>;
 
-struct Report<'a> {
-    out: &'a mut dyn Write,
-    started: Instant,
-}
+impl System for Windows {
+    type Device = ID3D11Device;
 
-impl Report<'_> {
-    /// Flushed every time, so the last line is there even when the PC stops working.
-    fn line(&mut self, text: &str) {
-        let time = self.started.elapsed().as_secs_f64();
-        // The caller knows when its file cannot be written; the checks go on regardless.
-        let _ = writeln!(self.out, "{time:6.1}s {text}");
-        let _ = self.out.flush();
+    fn now(&self) -> Instant {
+        Instant::now()
     }
 
-    /// Runs one check and says PASS or FAIL. None when it failed.
-    fn check<T: Text + Send + 'static>(
-        &mut self,
-        name: &str,
-        limit: Duration,
-        body: impl FnOnce(&Log<T>) -> Result<T, String> + Send + 'static,
-    ) -> Option<T> {
-        let result = self.run(name, limit, body);
-        match &result {
-            Ok(text) => self.line(&format!("PASS {name}: {text}")),
-            Err(text) => self.line(&format!("FAIL {name}: {text}")),
-        }
-        result.ok()
+    fn sleep(&self, time: Duration) {
+        std::thread::sleep(time);
     }
 
-    /// Runs `body` on its own thread and leaves it behind after `limit`.
-    fn run<T: Send + 'static>(
-        &mut self,
-        name: &str,
-        limit: Duration,
-        body: impl FnOnce(&Log<T>) -> Result<T, String> + Send + 'static,
-    ) -> Result<T, String> {
-        self.line(&format!("starting {name}"));
-        let (sender, news) = mpsc::channel();
-        let started = std::thread::Builder::new()
-            .name("check".into())
-            .spawn(move || {
-                let log = Log(sender);
-                let result = catch_unwind(AssertUnwindSafe(|| body(&log)))
-                    .unwrap_or_else(|_| Err("the check crashed, see above".into()));
-                let _ = log.0.send(News::Done(result));
-            });
-        let result = match started {
-            Err(e) => Err(format!("cannot start a thread: {e}")),
-            Ok(_) => {
-                let deadline = Instant::now() + limit;
-                loop {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    match news.recv_timeout(left) {
-                        Ok(News::Line(text)) => self.line(&format!("  {text}")),
-                        // The thread is not joined: its end runs clean-up code of the driver,
-                        // which could block.
-                        Ok(News::Done(result)) => break result,
-                        Err(RecvTimeoutError::Disconnected) => {
-                            break Err("the check ended without a result".into());
-                        }
-                        Err(RecvTimeoutError::Timeout) => {
-                            break Err(format!(
-                                "not finished after {} s, so Windows or the driver does not respond",
-                                limit.as_secs()
-                            ));
-                        }
-                    }
-                }
-            }
-        };
-        let crashes = std::mem::take(&mut *CRASHES.lock().unwrap_or_else(PoisonError::into_inner));
-        for crash in crashes {
-            self.line(&format!("  {crash}"));
-        }
-        result
+    fn lost(&self, device: &ID3D11Device) -> Option<u32> {
+        removed_reason(device).map(|e| e.code().0 as u32)
     }
-}
 
-enum News<T> {
-    Line(String),
-    Done(Result<T, String>),
-}
-
-/// Extra lines from a running check.
-struct Log<T>(mpsc::Sender<News<T>>);
-
-impl<T> Log<T> {
-    fn line(&self, text: String) {
-        // After a timeout nobody listens any more.
-        let _ = self.0.send(News::Line(text));
+    fn left_behind(&self) -> usize {
+        left_behind()
     }
 }
 
@@ -340,6 +263,8 @@ impl<T> Log<T> {
 #[derive(Clone)]
 struct Target {
     id: String,
+    /// Tells its graphics card from others.
+    card: String,
     width: u32,
     height: u32,
     refresh: u32,
@@ -349,6 +274,7 @@ impl Target {
     fn new(d: &Display) -> Self {
         Self {
             id: d.info.id.clone(),
+            card: d.card(),
             // Video needs even sizes.
             width: d.info.pixel_width & !1,
             height: d.info.pixel_height & !1,
@@ -445,7 +371,7 @@ fn close<T>(log: &Log<T>, what: &str, value: impl Sized) {
 
 fn open(method: Method, id: &str, log: &Log<String>) -> Result<Opened, String> {
     let display = find(id)?;
-    let device = create_device(&display.adapter)?;
+    let device = log.device(|| create_device(&display.adapter))?;
     Ok(match method {
         Method::Wgc => {
             let wgc = Wgc::open(&display, &device, false)?;
@@ -489,6 +415,7 @@ impl Opened {
             ));
         }
         close(log, "capture", self);
+        log.let_go();
     }
 }
 
@@ -508,6 +435,7 @@ fn look_at_still_desktop(target: &Target, log: &Log<String>) {
     });
     if let Err(e) = looked {
         log.line(format!("without the test window: {e}"));
+        log.let_go();
     }
 }
 
@@ -517,10 +445,14 @@ fn check_capture(target: &Target, method: Method, log: &Log<String>) -> Result<S
     }
     let window = Animation::start(target.id.clone())?;
     let mut started = Instant::now();
-    let mut capture = match (method, open(method, &target.id, log)) {
+    let opened = open(method, &target.id, log);
+    if opened.is_err() {
+        log.let_go();
+    }
+    let mut capture = match (method, opened) {
         // Windows allows a program one duplication per display, and the one from before may not
         // be released yet.
-        (Method::Dxgi, Err(e)) => {
+        (Method::Dxgi, Err(e)) if !log.has_lost() => {
             log.line(format!("trying once more after: {e}"));
             std::thread::sleep(Duration::from_secs(1));
             started = Instant::now();
@@ -810,7 +742,8 @@ impl Picture {
 
 fn check_conversion(target: &Target, log: &Log<String>) -> Result<String, String> {
     let (width, height) = (target.width, target.height);
-    let device = create_device(&find(&target.id)?.adapter)?;
+    let adapter = find(&target.id)?.adapter;
+    let device = log.device(|| create_device(&adapter))?;
     // Said here, where a device is made anyway: a driver that hangs costs this check only.
     if !has_video_support(&device) {
         log.line(format!(
@@ -928,7 +861,8 @@ fn check_encoder(target: &Target, run: Run, log: &Log<Encoded>) -> Result<Encode
         fps,
         trial,
     } = run;
-    let device = create_device(&find(&target.id)?.adapter)?;
+    let adapter = find(&target.id)?.adapter;
+    let device = log.device(|| create_device(&adapter))?;
     let picture = Picture::new(&device, width, height)?;
     let mut converter = Converter::new(&device, width, height)?;
 
@@ -943,6 +877,7 @@ fn check_encoder(target: &Target, run: Run, log: &Log<Encoded>) -> Result<Encode
         fps,
         bitrate: BITRATE,
     };
+    log.encoder_opens()?;
     let begin = Instant::now();
     let encoder = Encoder::open_trial(
         config,

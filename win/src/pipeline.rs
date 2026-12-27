@@ -27,7 +27,7 @@ use crate::encode::{Encoder, EncoderConfig};
 use crate::mouse::{self, Mouse};
 use crate::policy::{CaptureChoice, DEVICE_LOST, Hardware, Known, Method, Rect, offered_codecs};
 use crate::stream::{self, Coder, Machine, OpenError, Screen, Seen, Setup};
-use crate::sys::{finish_within, wide};
+use crate::sys::{finish_within, removed_reason, wide};
 use protocol::media::{
     DisplayInfo, EncodedFrame, FrameSink, InputSink, Platform, StreamSettings, VideoCodec,
     VideoStream,
@@ -321,11 +321,8 @@ impl Machine for Pc {
     }
 }
 
-/// Whether the driver has given this device up. Nothing brings it back then. A display that is
-/// gone, changed or asleep does not do that.
 fn is_lost(device: &ID3D11Device) -> bool {
-    // SAFETY: a plain call on a live interface.
-    unsafe { device.GetDeviceRemovedReason() }.is_err()
+    removed_reason(device).is_some()
 }
 
 /// One display with the device, the capture and the converter for it.
