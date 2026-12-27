@@ -678,6 +678,16 @@ struct Test {
     known: Arc<Mutex<Known>>,
 }
 
+/// Nobody goes on waiting for the made-up driver: what hangs returns, and the threads that look
+/// after closed devices see that their time has passed.
+impl Drop for Test {
+    fn drop(&mut self) {
+        let mut pc = lock(&self.pc);
+        pc.over = true;
+        pc.later += HANG_TIME;
+    }
+}
+
 impl Test {
     /// A PC where everything works and the screen moves.
     fn new() -> Self {
@@ -1044,7 +1054,6 @@ fn a_picture_comes_within_three_connections_wherever_one_encoder_works() {
                 }
                 remember(&t, &ALL[..failed]);
                 let needed = connections_until_a_picture(&t);
-                t.pc().over = true;
                 needed.is_none().then(|| {
                     let tried = t.encoders();
                     format!("{kinds:?}, {failed} remembered, WGC works: {wgc_works}: {tried:?}")
@@ -1054,7 +1063,7 @@ fn a_picture_comes_within_three_connections_wherever_one_encoder_works() {
     }
     let count = runs.len();
     // Most of them only wait.
-    let bad = side_by_side(40, runs);
+    let bad = side_by_side(32, runs);
     assert!(
         bad.is_empty(),
         "{} of {count}:\n{}",
