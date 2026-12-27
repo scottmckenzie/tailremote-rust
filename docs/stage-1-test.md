@@ -174,6 +174,9 @@ after `last problem:`. The web page only shows general texts such as "Connection
 
 ## 5. The measurements
 
+A step that goes wrong does not spoil the others: note it and go on, except where this document says
+to stop.
+
 Keep the viewer, browser, network and display settings the same all the way through. HDR stays off.
 Lines are also saved in `C:\tailremote-test\tailremote-report.txt`; each start of the program adds
 to the file, so do not delete it between steps.
@@ -182,10 +185,15 @@ to the file, so do not delete it between steps.
 
 The program can read the screen in two ways. Find the faster one.
 
-1. Start your game in borderless mode.
-2. Run `.\tailremote.exe --capture wgc`, open the new link, and play for one minute.
-3. Close the tab, wait for the `ended` line, press Ctrl+C.
-4. Do the same with `.\tailremote.exe --capture dxgi`.
+The figures cover everything from connecting to closing, so a menu, a loading screen or the desktop
+in that time would distort them.
+
+1. Run `.\tailremote.exe --capture wgc`.
+2. Start your game in borderless mode and get into a scene that moves.
+3. Only then open the new link on the viewer, and play for one minute.
+4. Close the viewer's tab **while the game still runs**, before you go to a menu or the desktop.
+5. Wait for the `ended` line and press Ctrl+C.
+6. Do the same with `.\tailremote.exe --capture dxgi`.
 
 In the two `ended` lines, check that they say `capture wgc` and `capture dxgi`. Compare `total`: it
 has three numbers, take the **middle** one (p95). The lower one wins. Below, replace `wgc` with
@@ -193,9 +201,14 @@ has three numbers, take the **middle** one (p95). The lower one wins. Below, rep
 
 ### 5.2 Ten minutes in a game
 
-1. Start the game in borderless mode.
-2. Run `.\tailremote.exe --capture wgc`, open the link on the viewer, and play for **10 minutes**.
-3. Close the tab, wait for the `ended` line, press Ctrl+C.
+The figures cover everything from connecting to closing. A pause in between (a menu, a loading
+screen, the desktop) spoils them: then repeat the run.
+
+1. Run `.\tailremote.exe --capture wgc`.
+2. Start the game in borderless mode and get into a scene that moves.
+3. Only then open the link on the viewer, and play for **10 minutes** without a pause.
+4. Close the viewer's tab **while the game still runs**, before you go to a menu or the desktop.
+5. Wait for the `ended` line and press Ctrl+C.
 
 The pass marks, for orientation: the `fps` after `last interval:` stays near 120 (or your display's
 refresh rate) while the game moves, and the middle number of `total` is 10 ms or less. Report it
@@ -276,23 +289,8 @@ results at the end of `click-delay.txt`.
 | Reload the page | The picture comes back |
 | Turn the viewer's Wi-Fi off for 10 seconds, then on | The picture comes back (give it half a minute) |
 | Leave the desktop idle for 2 minutes, then move a window | The picture is there and moves |
-| Connect a second device (below) | The second shows the picture, the first says "Connection lost." |
 
-The second device: a link works only once, so you have to hand over the login. Use a second
-computer, or a second browser on the viewer (for example Edge beside Chrome).
-
-1. In the first browser (connected): F12, **Application** tab, **Cookies**, the program's address.
-   Copy the value of `tailremote_session`.
-2. In the second browser, open `http://<address>:7445/`. It asks for an access token; do not type
-   one.
-3. In its Console, run this with the value put in, then reload the page:
-
-   ```js
-   document.cookie = "tailremote_session=PASTE_VALUE; path=/"
-   ```
-
-That value opens your PC while the program runs: do not send it to anyone. Then close both tabs
-and stop the program with Ctrl+C.
+Then close the tab and stop the program with Ctrl+C.
 
 ## 6. If something goes wrong
 
