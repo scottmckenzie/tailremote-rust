@@ -84,6 +84,8 @@ jobs:
       - name: Install the Rust toolchain
         run: |
           rustup toolchain install --profile minimal
+          # For tools/size.sh, which reads the program's list of DLLs.
+          rustup component add llvm-tools
           rustup show active-toolchain
           cargo --version
         timeout-minutes: 15
@@ -120,13 +122,11 @@ jobs:
         if: ${{ !cancelled() }}
         run: tools/windows-tests.sh
         timeout-minutes: 30
-      # The program as the user gets it: the checks so far ran the quick build. An older one
-      # must not be left for the next step to test when this build fails.
+      # The program as the user gets it: the checks so far ran the quick build. The script also
+      # checks its size, its DLLs, and that no path of this machine is in it.
       - name: Build the program as it ships
         if: ${{ !cancelled() }}
-        run: |
-          rm -f target/release/tailremote.exe
-          cargo build --release --locked --bin tailremote
+        run: tools/size.sh
         timeout-minutes: 20
       # Its self-test, then the screen in headless Chrome and a click back. Takes about 3 minutes.
       # Both run even when the first fails, so that the log shows everything.
@@ -162,7 +162,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
       # For the user: the very file that passed everything above. It is the build of this
-      # machine, not the cross-built program whose size tools/size.sh checks.
+      # machine, not the cross-built program of the job on Forgejo.
       - name: Keep the tested program
         if: ${{ success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
