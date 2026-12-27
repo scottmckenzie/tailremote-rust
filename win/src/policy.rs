@@ -882,7 +882,7 @@ impl InFlight {
         } else {
             self.compare(took, now);
         }
-        if self.inside.len() < self.places {
+        if self.inside.is_empty() {
             self.limit = self.places;
         }
         Some(took)
