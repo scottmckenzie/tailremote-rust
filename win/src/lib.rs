@@ -25,7 +25,7 @@ pub mod selftest;
 pub mod stream;
 #[cfg(windows)]
 mod sys;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod testing;
 
 // The one time limit of all tests.

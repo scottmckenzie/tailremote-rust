@@ -3,6 +3,7 @@
 use super::*;
 use crate::patience::PATIENCE;
 use crate::policy::Method::{Dxgi, Wgc};
+use crate::testing::{in_two_tries, second_try};
 use protocol::media::VideoCodec::{H264, H265};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -937,6 +938,11 @@ fn a_fixed_capture_method_stays_and_its_failure_is_told() {
 
 #[test]
 fn a_picture_goes_to_the_encoder_when_it_comes() {
+    let name = "a_picture_goes_to_the_encoder_when_it_comes";
+    in_two_tries(name, pictures_do_not_wait);
+}
+
+fn pictures_do_not_wait() {
     // What GitHub's machines have: 64 Hz, and pictures that are old when they come.
     let mut t = Test::new();
     t.fps = 60;
@@ -989,27 +995,48 @@ fn connections_until_a_picture(t: &Test) -> Option<usize> {
     None
 }
 
-/// Runs these on so many threads and returns what was wrong.
+/// Runs these on so many threads. Returns those that went wrong, and how.
 ///
 /// Not all at once: Windows starts and ends threads one after the other. In Wine that takes about
 /// 1 ms each time, and much longer on the slow machine of the Wine job. When 185 made-up PCs began
 /// together there, with three or four threads each, some threads waited for more than a minute to
 /// start or end, and tests that look at the clock failed.
-fn side_by_side(threads: usize, runs: Vec<impl FnOnce() -> Option<String> + Send>) -> Vec<String> {
-    let runs = Mutex::new(runs.into_iter());
+fn side_by_side<R: Fn() -> Option<String> + Sync>(threads: usize, runs: &[R]) -> Vec<(&R, String)> {
+    let next = AtomicUsize::new(0);
     let work = || {
         let mut bad = Vec::new();
-        loop {
-            let run = lock(&runs).next();
-            let Some(run) = run else { return bad };
-            bad.extend(run());
+        while let Some(run) = runs.get(next.fetch_add(1, Ordering::SeqCst)) {
+            bad.extend(run().map(|how| (run, how)));
         }
+        bad
     };
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
         let bad = workers.into_iter().map(|worker| worker.join().unwrap());
         bad.flatten().collect()
     })
+}
+
+/// The same for runs in which something has to happen in time. What goes wrong runs again, one
+/// after the other when all the others have ended, and only what goes wrong then too is returned.
+/// But if much goes wrong, all of that counts at once: a second try of each would take longer than
+/// the whole program may, and then nobody would be told which they were.
+fn run_in_time<R: Fn() -> Option<String> + Sync>(
+    test: &str,
+    threads: usize,
+    runs: &[R],
+) -> Vec<String> {
+    const MOST: usize = 10;
+    let bad = side_by_side(threads, runs);
+    let again = bad.len() <= MOST;
+    let result = bad.into_iter().map(|(run, how)| {
+        if !again {
+            return Some(how);
+        }
+        second_try(test, &how);
+        run()
+    });
+    result.flatten().collect()
 }
 
 /// These have failed in an earlier stream, the first of them the longest ago.
@@ -1063,7 +1090,8 @@ fn a_picture_comes_within_three_connections_wherever_one_encoder_works() {
     }
     let count = runs.len();
     // Most of them only wait.
-    let bad = side_by_side(32, runs);
+    let name = "a_picture_comes_within_three_connections_wherever_one_encoder_works";
+    let bad = run_in_time(name, 32, &runs);
     assert!(
         bad.is_empty(),
         "{} of {count}:\n{}",
@@ -1092,7 +1120,8 @@ fn hardware_that_opens_slowly_is_used_if_the_viewer_can_wait_for_it() {
             });
         }
     }
-    let bad = side_by_side(12, runs);
+    let name = "hardware_that_opens_slowly_is_used_if_the_viewer_can_wait_for_it";
+    let bad = run_in_time(name, 12, &runs);
     assert!(bad.is_empty(), "\n{}", bad.join("\n"));
 }
 
@@ -1478,6 +1507,11 @@ fn an_encoder_that_holds_a_picture_back_keeps_its_pace() {
 
 #[test]
 fn an_encoder_that_works_on_two_pictures_at_once_keeps_up_with_a_fast_display() {
+    let name = "an_encoder_that_works_on_two_pictures_at_once_keeps_up_with_a_fast_display";
+    in_two_tries(name, two_pictures_at_once_keep_up);
+}
+
+fn two_pictures_at_once_keep_up() {
     let mut t = Test::new();
     t.fps = 120;
     {
@@ -1507,8 +1541,9 @@ fn nothing_queues_behind_a_slow_encoder_or_viewer() {
     let t = Test::new();
     t.pc().encode_time = Duration::from_millis(50);
     let stream = t.start();
-    // It gets a second one for a moment, to see whether it works on both.
-    t.viewer.wait_for_frames(60);
+    // It gets a second one for about eight pictures, to see whether it works on both, and for as
+    // many when the first one was slow, see `InFlight`.
+    t.viewer.wait_for_frames(120);
     assert_eq!(stream.stats().at_once, 1);
     {
         let inside = &t.pc().inside;
@@ -1763,7 +1798,9 @@ fn the_driver_is_never_lost_more_than_three_times_in_a_minute() {
             });
         }
     }
-    let bad = side_by_side(threads, runs);
+    // No second try: once is too often.
+    let bad = side_by_side(threads, &runs);
+    let bad: Vec<_> = bad.into_iter().map(|(_, how)| how).collect();
     assert!(bad.is_empty(), "\n{}", bad.join("\n"));
 }
 

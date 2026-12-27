@@ -489,7 +489,7 @@ mod tests {
     use crate::patience::PATIENCE;
     use crate::policy::percentile;
     use crate::selftest::Animation;
-    use crate::testing::{is_wine, one_at_a_time, say, skipped};
+    use crate::testing::{in_two_tries, is_wine, one_at_a_time, say, skipped};
     use protocol::media::has_parameter_sets;
     use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
     use windows::Win32::System::Threading::{
@@ -779,6 +779,12 @@ mod tests {
 
     #[test]
     fn a_display_that_is_not_there_is_a_failure_with_a_reason() {
+        // Wine needs 0.4 s for the list of displays, and the stream waits 3 s for it.
+        let name = "a_display_that_is_not_there_is_a_failure_with_a_reason";
+        in_two_tries(name, look_for_a_display_that_is_not_there);
+    }
+
+    fn look_for_a_display_that_is_not_there() {
         let _turn = one_at_a_time();
         let platform = WindowsPlatform::new(CaptureChoice::Auto, Some(VideoCodec::H264));
         let viewer = Arc::new(Viewer::default());
@@ -801,6 +807,7 @@ mod tests {
 
     #[test]
     fn this_pc_has_a_name_a_display_and_h264() {
+        let _turn = one_at_a_time();
         let platform = WindowsPlatform::new(CaptureChoice::Auto, None);
         let name = platform.device_name();
         assert!(!name.is_empty() && !name.contains('\0'), "{name:?}");

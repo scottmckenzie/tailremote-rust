@@ -16,8 +16,13 @@ skipped_tests() { # output file; what went to stderr may be in the same name wit
     cat "$1" "$1.err" 2>/dev/null | tr -d '\r' | grep -ao 'SKIPPED [a-z0-9_]*: .*' | sort || true
 }
 
+# The same for what had to happen in time and only did so the second time.
+second_tries() { # output file, as above
+    cat "$1" "$1.err" 2>/dev/null | tr -d '\r' | grep -ao 'SECOND TRY [a-z0-9_]*: .*' | sort || true
+}
+
 # Judges one test program and prints one line, and one for each skipped test, which do not count
-# for `total`. Returns 1 if it failed.
+# for `total`, and for each second try. Returns 1 if it failed.
 check_program() { # name, output file, exit code, seconds, time limit
     local name=$1 out=$2 code=$3 seconds=$4 limit=$5 ran want skipped=0 lines
     # The last "test result" line is the program's own count.
@@ -37,6 +42,8 @@ check_program() { # name, output file, exit code, seconds, time limit
         [ -z "$lines" ] || skipped=$(wc -l <<<"$lines")
         ran=$((ran - skipped))
         echo "PASS $name: $ran tests in $seconds s$([ "$skipped" -eq 0 ] || echo ", $skipped skipped")"
+        [ -z "$lines" ] || printf '    %s\n' "${lines//$'\n'/$'\n    '}"
+        lines=$(second_tries "$out")
         [ -z "$lines" ] || printf '    %s\n' "${lines//$'\n'/$'\n    '}"
         total=$((total + ran))
         return 0
