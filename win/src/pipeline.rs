@@ -25,9 +25,13 @@ use crate::convert::Converter;
 use crate::display::{Display, create_device, displays, place};
 use crate::encode::{Encoder, EncoderConfig};
 use crate::mouse::{self, Mouse};
-use crate::policy::{CaptureChoice, DEVICE_LOST, Hardware, Known, Method, Rect, offered_codecs};
-use crate::stream::{self, Coder, Machine, OpenError, Screen, Seen, Setup};
-use crate::sys::{finish_within, removed_reason, wide};
+use crate::policy::{
+    Blame, CaptureChoice, DEVICE_LOST, EncoderKind, Hardware, Known, Method, Rect, offered_codecs,
+};
+use crate::stream::{
+    self, Closing, Coder, Device, Machine, OpenError, Screen, Seen, Setup, Suspect,
+};
+use crate::sys::{finish_within, left_behind, removed_reason, wide};
 use protocol::media::{
     DisplayInfo, EncodedFrame, FrameSink, InputSink, Platform, StreamSettings, VideoCodec,
     VideoStream,
@@ -144,15 +148,20 @@ fn try_h265(known: &Arc<Mutex<Known>>) -> Result<(), String> {
     let (result, tried) = mpsc::channel();
     let known = known.clone();
     let work = move || {
-        let known = || known.lock().unwrap_or_else(PoisonError::into_inner);
+        let paused = || {
+            let known = known.lock().unwrap_or_else(PoisonError::into_inner);
+            known.pause(Instant::now()).is_some()
+        };
         let mut last = Err("no display is connected".to_string());
         for display in displays() {
-            if known().pause(Instant::now()).is_some() {
+            if paused() {
                 break;
             }
             last = create_device(&display.adapter).and_then(|device| {
+                let (left_before, begun) = (left_behind(), Instant::now());
+                let closing = Closing::begin(&known, device.clone());
                 let config = EncoderConfig {
-                    device: device.clone(),
+                    device,
                     codec: VideoCodec::H265,
                     software: false,
                     width: 1280,
@@ -161,11 +170,18 @@ fn try_h265(known: &Arc<Mutex<Known>>) -> Result<(), String> {
                     bitrate: 10_000_000,
                 };
                 let opened = Encoder::open(config, Box::new(|_| {})).map(drop);
-                if is_lost(&device) {
-                    known().device_lost(Instant::now());
-                    return Err(DEVICE_LOST.into());
+                let suspect = Suspect {
+                    card: display.card(),
+                    kind: EncoderKind {
+                        codec: VideoCodec::H265,
+                        software: false,
+                    },
+                    blame: Blame::Maybe(begun),
+                };
+                match closing.end(left_behind() > left_before, Some(suspect)) {
+                    true => Err(DEVICE_LOST.into()),
+                    false => opened,
                 }
-                opened
             });
             if last.is_ok() {
                 break;
@@ -270,59 +286,75 @@ impl Machine for Pc {
         self.awake
     }
 
-    fn open(&mut self, method: Method, show_cursor: bool) -> Result<PcScreen, OpenError> {
-        let error = |capture| {
-            move |reason| OpenError {
-                reason,
-                capture,
-                lost: false,
-            }
+    fn left_behind(&self) -> usize {
+        left_behind()
+    }
+
+    fn open(
+        &mut self,
+        method: Method,
+        show_cursor: bool,
+    ) -> Result<PcScreen, OpenError<ID3D11Device>> {
+        let error = |reason| OpenError {
+            reason,
+            capture: false,
+            device: None,
         };
-        let gone = || error(false)(format!("{} is gone", self.display));
+        let gone = || error(format!("{} is gone", self.display));
         // Looked up again each time: after a change everything about it can be different.
         let displays = self.listed.take().unwrap_or_else(displays);
         let display = displays.into_iter().find(|d| d.info.id == self.display);
         let display = display.ok_or_else(gone)?;
         let place = place(display.monitor).ok_or_else(gone)?;
-        let device = create_device(&display.adapter).map_err(error(false))?;
-        let error = |capture| {
-            let device = &device;
-            move |reason| OpenError {
+        let device = create_device(&display.adapter).map_err(error)?;
+        // When this returns an error, everything that it made on the device is closed.
+        open_on(&display, place, &device, method, show_cursor).map_err(|(reason, capture)| {
+            OpenError {
                 reason,
                 capture,
-                lost: is_lost(device),
+                device: Some(device),
             }
-        };
-        // Encoders take only even sizes. The converter scales away the odd row or column.
-        let size = (
-            (display.info.pixel_width & !1).max(2),
-            (display.info.pixel_height & !1).max(2),
-        );
-        let converter = Converter::new(&device, size.0, size.1).map_err(error(false))?;
-        let capture: Box<dyn Capture> = match method {
-            Method::Wgc => {
-                Box::new(Wgc::open(&display, &device, show_cursor).map_err(error(true))?)
-            }
-            Method::Dxgi => Box::new(Dxgi::open(&display, &device).map_err(error(true))?),
-        };
-        Ok(PcScreen {
-            capture,
-            newest: None,
-            nv12: None,
-            converter,
-            device,
-            monitor: display.monitor,
-            place,
-            size,
-            refresh_rate: display.info.refresh_rate,
-            #[cfg(test)]
-            steps: tests::Steps::default(),
         })
     }
 }
 
-fn is_lost(device: &ID3D11Device) -> bool {
-    removed_reason(device).is_some()
+/// An error also says whether it was the way of capturing that failed.
+fn open_on(
+    display: &Display,
+    place: (String, Rect),
+    device: &ID3D11Device,
+    method: Method,
+    show_cursor: bool,
+) -> Result<PcScreen, (String, bool)> {
+    // Encoders take only even sizes. The converter scales away the odd row or column.
+    let size = (
+        (display.info.pixel_width & !1).max(2),
+        (display.info.pixel_height & !1).max(2),
+    );
+    let converter = Converter::new(device, size.0, size.1).map_err(|e| (e, false))?;
+    let capture: Box<dyn Capture> = match method {
+        Method::Wgc => Box::new(Wgc::open(display, device, show_cursor).map_err(|e| (e, true))?),
+        Method::Dxgi => Box::new(Dxgi::open(display, device).map_err(|e| (e, true))?),
+    };
+    Ok(PcScreen {
+        capture,
+        newest: None,
+        nv12: None,
+        converter,
+        device: device.clone(),
+        monitor: display.monitor,
+        place,
+        size,
+        refresh_rate: display.info.refresh_rate,
+        #[cfg(test)]
+        steps: tests::Steps::default(),
+    })
+}
+
+impl Device for ID3D11Device {
+    fn lost(&self) -> bool {
+        removed_reason(self).is_some()
+    }
 }
 
 /// One display with the device, the capture and the converter for it.
@@ -346,6 +378,7 @@ struct PcScreen {
 
 impl Screen for PcScreen {
     type Coder = Encoder;
+    type Device = ID3D11Device;
 
     fn size(&self) -> (u32, u32) {
         self.size
@@ -379,8 +412,8 @@ impl Screen for PcScreen {
         place(self.monitor).as_ref() != Some(&self.place)
     }
 
-    fn lost(&self) -> bool {
-        is_lost(&self.device)
+    fn device(&self) -> ID3D11Device {
+        self.device.clone()
     }
 
     fn open_coder(

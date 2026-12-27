@@ -4,8 +4,8 @@
 
 use crate::policy::{
     Blame, CaptureChoice, CaptureOrder, DEVICE_LOST, EncoderKind, EncoderSteps, FIRST_PICTURE,
-    Hardware, InFlight, KeyframeRequests, Known, Method, Next, Pace, STALL_TIME, encoders_for,
-    needs_new_encoder, no_encoder_left, should_encode, unplayable,
+    HANG_TIME, Hardware, InFlight, KeyframeRequests, Known, Method, Next, Pace, STALL_TIME,
+    encoders_for, needs_new_encoder, no_encoder_left, should_encode, unplayable,
 };
 use protocol::media::{
     EncodedFrame, FrameSink, StreamSettings, VideoCodec, VideoStats, VideoStream,
@@ -42,6 +42,8 @@ const STUCK: u32 = 20;
 const STUCK_AT_FIRST: u32 = 6;
 /// How long dropping a stream waits for the video thread. It normally needs a few milliseconds.
 const STOP_LIMIT: Duration = Duration::from_secs(1);
+/// How often to look at the device of something that was left behind.
+const LOOK_BEHIND: Duration = Duration::from_millis(100);
 
 /// Opens the screen, again and again if need be. Lives on the video thread.
 pub trait Machine {
@@ -55,21 +57,38 @@ pub trait Machine {
     fn now(&self) -> Instant {
         Instant::now()
     }
-    fn open(&mut self, method: Method, show_cursor: bool) -> Result<Self::Screen, OpenError>;
+    /// How many times so far closing something on this thread took so long that it was left behind.
+    fn left_behind(&self) -> usize;
+    fn open(
+        &mut self,
+        method: Method,
+        show_cursor: bool,
+    ) -> Result<Self::Screen, OpenError<<Self::Screen as Screen>::Device>>;
 }
 
-pub struct OpenError {
+pub struct OpenError<D> {
     pub reason: String,
     /// The way of capturing failed, so another one may work. False when nothing else would help,
     /// for example because the display is gone.
     pub capture: bool,
-    /// A graphics device was made and is lost already.
-    pub lost: bool,
+    /// The graphics device if one was made. Nothing uses it any more.
+    pub device: Option<D>,
+}
+
+/// A graphics device. It can still be asked when the screen is closed.
+pub trait Device: Send + 'static {
+    /// Whether the driver has given it up. Everything that uses it fails then.
+    fn lost(&self) -> bool;
+    /// The clock for `Known`, as in `Machine`.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// One display that is being captured. It keeps the newest picture.
 pub trait Screen {
     type Coder: Coder;
+    type Device: Device;
     /// What pictures have after `prepare`. Even numbers.
     fn size(&self) -> (u32, u32);
     fn refresh_rate(&self) -> u32;
@@ -79,8 +98,10 @@ pub trait Screen {
     /// Whether the display is gone or has changed its place or size. Not every way of capturing
     /// says so by itself.
     fn moved(&self) -> bool;
-    /// Whether the graphics device is gone. Everything that used it fails then.
-    fn lost(&self) -> bool;
+    fn device(&self) -> Self::Device;
+    fn lost(&self) -> bool {
+        self.device().lost()
+    }
     fn open_coder(
         &self,
         setup: Setup,
@@ -421,27 +442,19 @@ impl<M: Machine> Film<M> {
                 self.choose();
             }
             let method = self.capture.method();
+            let left_before = self.machine.left_behind();
             let cut = match self.machine.open(method, self.wishes.show_cursor) {
                 Ok(mut screen) => {
                     self.control.lock().stats.capture = method.as_str().into();
                     let mut encoder = None;
                     self.blame = Blame::None;
                     let cut = self.film(&mut screen, &mut encoder);
-                    // Noted before the encoder is closed, because that can take seconds and the
-                    // viewer may be back before. But closing it can also be what ends the device.
-                    if !screen.lost() {
-                        encoder = None;
-                    }
-                    let cut = match screen.lost() {
-                        true => self.device_lost(),
-                        false => cut,
-                    };
-                    drop(encoder);
-                    cut
+                    self.close(screen, encoder, left_before, cut)
                 }
                 Err(e) => {
-                    if e.lost {
-                        lock(&self.known).device_lost(self.machine.now());
+                    if let Some(device) = e.device {
+                        let left = self.machine.left_behind() > left_before;
+                        Closing::begin(&self.known, device).end(left, None);
                     }
                     Cut::Failed {
                         untried: e.capture && self.capture_failed(&e.reason),
@@ -461,6 +474,48 @@ impl<M: Machine> Film<M> {
             }
         }
         Ok(())
+    }
+
+    /// Closes the encoder and then the screen, and notes when the device is lost, which closing them
+    /// can do as well. `left_before` is `Machine::left_behind` from before the screen was opened.
+    fn close(
+        &mut self,
+        screen: M::Screen,
+        encoder: Option<Encoding<<M::Screen as Screen>::Coder>>,
+        left_before: usize,
+        cut: Cut,
+    ) -> Cut {
+        // Before anything is closed, because that can take seconds and the viewer may be back
+        // before.
+        if screen.lost() {
+            let cut = self.device_lost();
+            drop(encoder);
+            return cut;
+        }
+        let closing = Closing::begin(&self.known, screen.device());
+        let left = self.machine.left_behind();
+        drop(encoder);
+        if screen.lost() {
+            let cut = self.device_lost();
+            closing.forget();
+            return cut;
+        }
+        // What was left behind of the encoder can still end the driver.
+        let suspect = (self.machine.left_behind() > left).then(|| Suspect {
+            card: self.card.clone(),
+            kind: self.encoders.kind(),
+            blame: self.blame,
+        });
+        drop(screen);
+        let lost = closing.end(self.machine.left_behind() > left_before, suspect);
+        match cut {
+            // Tells more than that the display has changed.
+            Cut::Changed if lost => Cut::Failed {
+                reason: DEVICE_LOST.into(),
+                untried: false,
+            },
+            cut => cut,
+        }
     }
 
     /// The error is for the viewer: too many devices were lost, by this stream or others.
@@ -564,7 +619,9 @@ impl<M: Machine> Film<M> {
                     if screen.lost() {
                         return Cut::Changed;
                     }
-                    self.blame = Blame::Sure;
+                    // Something else can end the driver while it opens, so once proves nothing. If
+                    // it does not open and the device is not lost, that does.
+                    self.blame = Blame::Maybe(self.machine.now());
                     match self.open_encoder(screen, fps) {
                         Ok(running) => {
                             self.blame = Blame::Maybe(running.opened);
@@ -808,6 +865,78 @@ impl<M: Machine> Film<M> {
             fresh: true,
             noted: false,
         })
+    }
+}
+
+/// The device of a screen that is being closed. Closing it can end the driver, so it counts as lost
+/// until that is ruled out.
+pub(crate) struct Closing<D> {
+    known: Arc<Mutex<Known>>,
+    device: D,
+    since: Instant,
+}
+
+/// An encoder that can be the reason if the device is lost.
+pub(crate) struct Suspect {
+    pub card: String,
+    pub kind: EncoderKind,
+    pub blame: Blame,
+}
+
+impl<D: Device> Closing<D> {
+    pub fn begin(known: &Arc<Mutex<Known>>, device: D) -> Self {
+        let since = device.now();
+        lock(known).closing(since);
+        Self {
+            known: known.clone(),
+            device,
+            since,
+        }
+    }
+
+    /// Call when the device was lost and that is counted already.
+    fn forget(self) {
+        lock(&self.known).closed(self.since, None);
+    }
+
+    /// Call when everything is closed. `left`: something took too long and was left behind. True if
+    /// the device is lost by now. If not, but something was left behind, a thread goes on looking
+    /// at it for `HANG_TIME`, because nobody else may have the device any more.
+    pub fn end(self, left: bool, suspect: Option<Suspect>) -> bool {
+        if self.has_lost(suspect.as_ref()) {
+            return true;
+        }
+        if !left {
+            lock(&self.known).closed(self.since, None);
+            return false;
+        }
+        let until = self.device.now() + HANG_TIME;
+        // If there can be no thread, the device counts as lost for a minute.
+        let _ = std::thread::Builder::new()
+            .name("left-behind".into())
+            .spawn(move || {
+                while !self.has_lost(suspect.as_ref()) {
+                    if self.device.now() >= until {
+                        lock(&self.known).closed(self.since, None);
+                        break;
+                    }
+                    std::thread::sleep(LOOK_BEHIND);
+                }
+            });
+        false
+    }
+
+    fn has_lost(&self, suspect: Option<&Suspect>) -> bool {
+        if !self.device.lost() {
+            return false;
+        }
+        let now = self.device.now();
+        let mut known = lock(&self.known);
+        known.closed(self.since, Some(now));
+        if let Some(Suspect { card, kind, blame }) = suspect {
+            known.blame(card, *kind, *blame, now);
+        }
+        true
     }
 }
 

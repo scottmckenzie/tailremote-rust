@@ -29,7 +29,7 @@ pub trait System: Clone + Send + 'static {
     fn sleep(&self, time: Duration);
     /// The reason if the driver has given this device up.
     fn lost(&self, device: &Self::Device) -> Option<u32>;
-    /// How many times so far closing something took so long that it was left behind.
+    /// How many times so far closing something on this thread took so long that it was left behind.
     fn left_behind(&self) -> usize;
 }
 

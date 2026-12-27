@@ -6,7 +6,7 @@
 // back because a thread left behind by `finish_within` may still use COM objects.
 
 use crate::policy::without_paths;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 use windows::Win32::Foundation::FreeLibrary;
@@ -141,11 +141,13 @@ pub(crate) fn wide(text: &[u16]) -> String {
     String::from_utf16_lossy(&text[..end])
 }
 
-/// How many times `finish_within` has left its thread behind.
-static LEFT_BEHIND: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static LEFT_BEHIND: Cell<usize> = const { Cell::new(0) };
+}
 
+/// How many times `finish_within` has left something behind that the calling thread gave it.
 pub(crate) fn left_behind() -> usize {
-    LEFT_BEHIND.load(Ordering::Relaxed)
+    LEFT_BEHIND.get()
 }
 
 /// Runs `work` on a thread of its own and waits for it no longer than `limit`. When a driver has
@@ -164,7 +166,7 @@ pub(crate) fn finish_within(
         });
     // Nothing is ever sent: the wait ends when the thread drops its end.
     if started.is_ok() && finished.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
-        LEFT_BEHIND.fetch_add(1, Ordering::Relaxed);
+        LEFT_BEHIND.set(LEFT_BEHIND.get() + 1);
         return false;
     }
     started.is_ok()

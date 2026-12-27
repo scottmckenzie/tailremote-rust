@@ -235,6 +235,10 @@ const REMEMBERED: Duration = Duration::from_secs(5 * 60);
 /// other programs can have a share in that.
 const MOST_LOST: usize = 3;
 const LOST_TIME: Duration = Duration::from_secs(60);
+/// How long something that was left behind while it closed can still end the graphics driver.
+/// Windows gives a driver 2 s before it resets it, and then 5 s for that (TdrDelay and
+/// TdrDdiDelay). Where it is set to give much more, there cannot be six resets in a minute.
+pub const HANG_TIME: Duration = Duration::from_secs(10);
 /// What the viewer and the status say about a lost device.
 pub const DEVICE_LOST: &str = "The graphics driver stopped working";
 
@@ -243,9 +247,10 @@ pub const DEVICE_LOST: &str = "The graphics driver stopped working";
 pub enum Blame {
     /// There is none, or it has had no picture to encode yet.
     None,
-    /// It did not open, or it got a picture and gave none.
+    /// It got a picture and gave none.
     Sure,
-    /// It was opened at this time, and that has just happened or it gave pictures since.
+    /// It was opened at this time, whether that worked or not, and has just been or gave pictures
+    /// since.
     Maybe(Instant),
 }
 
@@ -265,13 +270,15 @@ pub enum Blame {
 ///   a picture, which it can if some viewer plays nothing else.
 /// - Not remembered is a capture that fails while the display may still be waking up.
 /// - An encoder that loses the graphics device with its first picture has failed. One that loses it
-///   when it is opened, or after it gave pictures, has failed the second time that this happens
-///   within `REMEMBERED`. It does not count if the encoder was opened `REMEMBERED` ago or longer: a
+///   when it is opened, also if it does not open then, or after it gave pictures, has failed the
+///   second time that this happens within `REMEMBERED`. It does not count if the encoder was opened `REMEMBERED` ago or longer: a
 ///   game that crashes and a new driver end the device as well. The time is that long because an
 ///   encoder that does it every other minute is of no use either.
 /// - Whatever the cause, over all streams: after `MOST_LOST` lost devices within `LOST_TIME` no
 ///   stream makes another one for `LOST_TIME`. It ends and says so. The device that a second
 ///   stream has at that moment, while one viewer replaces another, can still be one more.
+/// - Closing the encoder or the capture can end the driver too. A device counts as lost while that
+///   goes on, and if something does not close and is left behind, for up to `HANG_TIME` after that.
 ///
 /// A stream asks when it starts and when it opens the screen again after a picture. In between it
 /// stays with what works, so one that is in software may stay there much longer than `REMEMBERED`.
@@ -284,8 +291,15 @@ pub struct Known {
     opening: Vec<Failure>,
     /// Encoders that have lost the device once.
     suspects: Vec<Failure>,
-    /// When devices were lost, as far as `LOST_TIME` before the last time.
-    lost: Vec<Instant>,
+    /// The lost devices, as far as `LOST_TIME` before the last one.
+    lost: Vec<Loss>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Loss {
+    at: Instant,
+    /// Not lost yet, see `Known::closing`.
+    closing: bool,
 }
 
 struct Failure {
@@ -378,15 +392,40 @@ impl Known {
 
     /// Call once for each graphics device that is lost, whatever was the reason.
     pub fn device_lost(&mut self, now: Instant) {
+        self.count(now, false);
+    }
+
+    /// Call before everything that uses a graphics device is closed, and `closed` with the same
+    /// time as soon as it is clear whether that has ended the driver, and when.
+    pub fn closing(&mut self, now: Instant) {
+        self.count(now, true);
+    }
+
+    pub fn closed(&mut self, since: Instant, lost: Option<Instant>) {
+        let this = Loss {
+            at: since,
+            closing: true,
+        };
+        // It is not there any more if that took longer than a minute.
+        if let Some(place) = self.lost.iter().position(|loss| *loss == this) {
+            self.lost.remove(place);
+        }
+        if let Some(at) = lost {
+            self.device_lost(at);
+        }
+    }
+
+    fn count(&mut self, at: Instant, closing: bool) {
         self.lost
-            .retain(|at| now.saturating_duration_since(*at) < LOST_TIME);
-        self.lost.push(now);
+            .retain(|loss| at.saturating_duration_since(loss.at) < LOST_TIME);
+        self.lost.push(Loss { at, closing });
     }
 
     /// When no graphics device may be made now: how many were lost, and for how long to make none.
     pub fn too_many_lost(&self, now: Instant) -> Option<(usize, Duration)> {
-        let last = self.lost.last().filter(|_| self.lost.len() >= MOST_LOST)?;
-        let left = LOST_TIME.saturating_sub(now.saturating_duration_since(*last));
+        let times = self.lost.iter().map(|loss| loss.at);
+        let last = times.max().filter(|_| self.lost.len() >= MOST_LOST)?;
+        let left = LOST_TIME.saturating_sub(now.saturating_duration_since(last));
         (!left.is_zero()).then_some((self.lost.len(), left))
     }
 
@@ -1539,6 +1578,37 @@ mod tests {
             known.device_lost(t2 + i * minute / 2);
             assert_eq!(known.pause(t2 + i * minute / 2), None);
         }
+    }
+
+    #[test]
+    fn a_device_counts_as_lost_until_it_is_closed_well() {
+        let (t0, minute) = (Instant::now(), Duration::from_secs(60));
+        let mut known = Known::default();
+        let left = |known: &Known, now| known.too_many_lost(now);
+        known.device_lost(t0);
+        known.closing(t0);
+        known.closing(t0);
+        assert_eq!(left(&known, t0), Some((3, minute)));
+        // One is well, the other was lost after a while, and the minute counts from then.
+        known.closed(t0, None);
+        assert_eq!(left(&known, t0), None);
+        known.closed(t0, Some(t0 + ms(5000)));
+        assert_eq!(left(&known, t0 + ms(5000)), None);
+        known.device_lost(t0 + ms(3000));
+        assert_eq!(left(&known, t0 + ms(5000)), Some((3, minute)));
+        assert_eq!(left(&known, t0 + ms(65_000)), None);
+
+        // Nothing goes wrong when it is forgotten before it is closed.
+        let mut known = Known::default();
+        known.closing(t0);
+        known.device_lost(t0 + minute);
+        known.closed(t0, None);
+        known.closed(t0, None);
+        known.device_lost(t0 + minute);
+        assert_eq!(left(&known, t0 + minute), None);
+        known.closing(t0 + minute);
+        known.closed(t0 + minute, Some(t0 + minute));
+        assert_eq!(left(&known, t0 + minute), Some((3, minute)));
     }
 
     #[test]
