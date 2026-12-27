@@ -16,7 +16,8 @@ skipped_tests() { # output file; what went to stderr may be in the same name wit
     cat "$1" "$1.err" 2>/dev/null | tr -d '\r' | grep -ao 'SKIPPED [a-z0-9_]*: .*' | sort || true
 }
 
-# The same for what had to happen in time and only did so the second time.
+# The same for what had to happen in time and only did so the second time. The tests try again only
+# in Wine.
 second_tries() { # output file, as above
     cat "$1" "$1.err" 2>/dev/null | tr -d '\r' | grep -ao 'SECOND TRY [a-z0-9_]*: .*' | sort || true
 }

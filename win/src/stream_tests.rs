@@ -3,7 +3,7 @@
 use super::*;
 use crate::patience::PATIENCE;
 use crate::policy::Method::{Dxgi, Wgc};
-use crate::testing::{in_two_tries, second_try};
+use crate::testing::{in_two_tries, is_wine, second_try};
 use protocol::media::VideoCodec::{H264, H265};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -1028,10 +1028,10 @@ fn side_by_side<R: Fn() -> Option<String> + Sync>(threads: usize, runs: &[R]) ->
     })
 }
 
-/// The same for runs in which something has to happen in time. What goes wrong runs again, one
-/// after the other when all the others have ended, and only what goes wrong then too is returned.
-/// But if much goes wrong, all of that counts at once: a second try of each would take longer than
-/// the whole program may, and then nobody would be told which they were.
+/// The same for runs in which something has to happen in time. In Wine, see `second_try`, what goes
+/// wrong runs again, one after the other when all the others have ended, and only what goes wrong
+/// then too is returned. But if much goes wrong, all of that counts at once: a second try of each
+/// would take longer than the whole program may, and then nobody would be told which they were.
 fn run_in_time<R: Fn() -> Option<String> + Sync>(
     test: &str,
     threads: usize,
@@ -1039,7 +1039,7 @@ fn run_in_time<R: Fn() -> Option<String> + Sync>(
 ) -> Vec<String> {
     const MOST: usize = 10;
     let bad = side_by_side(threads, runs);
-    let again = bad.len() <= MOST;
+    let again = is_wine() && bad.len() <= MOST;
     let result = bad.into_iter().map(|(run, how)| {
         if !again {
             return Some(how);

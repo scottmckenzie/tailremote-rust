@@ -30,6 +30,11 @@ pub fn is_wine() -> bool {
     }
 }
 
+#[cfg(not(windows))]
+pub fn is_wine() -> bool {
+    false
+}
+
 /// Says that this machine cannot do a test. The test harness has no word for that and counts the
 /// test as passed, so tools/test-checks.sh looks for this line. It goes past the harness, which
 /// hides what a passing test prints.
@@ -38,15 +43,20 @@ pub fn skipped(test: &str, reason: &str) {
     say(&format!("SKIPPED {test}: {reason}"));
 }
 
-/// Call before something is tried again that has to happen in time and did not. On a slow machine,
-/// beside all the other tests, that is no fault yet. tools/test-checks.sh looks for this line, so
-/// that it is seen although the test passes. Not for what must never happen: once is a fault then.
+/// Call before something is tried again that has to happen in time and did not. Only in Wine: its
+/// job runs on a slow machine, where that is no fault yet, beside all the other tests. Everywhere
+/// else the first failure counts, or a fault that shows only now and then would pass.
+/// tools/test-checks.sh looks for this line, so that it is seen although the test passes. Not for
+/// what must never happen: once is a fault then, in Wine too.
 pub fn second_try(test: &str, failed: &str) {
     say(&format!("SECOND TRY {test}: {}", failed.replace('\n', " ")));
 }
 
 /// Runs a whole test like that.
 pub fn in_two_tries(test: &str, body: impl Fn()) {
+    if !is_wine() {
+        return body();
+    }
     if let Err(panic) = catch_unwind(AssertUnwindSafe(&body)) {
         let text = panic.downcast_ref::<String>().map(String::as_str);
         let text = text.or(panic.downcast_ref::<&str>().copied());
