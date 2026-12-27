@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { userInfo } from 'node:os';
-import { findChrome, stopChild } from '../tools/chrome.mjs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir, userInfo } from 'node:os';
+import { join } from 'node:path';
+import { START_MS, findChrome, newChrome, stopChild } from '../tools/chrome.mjs';
 import {
   redactor, findLink, targets, aim, laidOut, judgeSize, judgePointer, judgeClicks, judgeSession,
   runRound, startProcess,
@@ -135,7 +137,10 @@ function world(faults = {}) {
   const proc = (name) => ({
     output: () => (name === 'host' ? hostOutput : ''),
     exited: () => (faults.exits === name ? 3 : null),
-    stop: async () => void stopped.push(name),
+    stop: async () => {
+      if (faults.stuck === name) throw new Error('process 42 did not end');
+      stopped.push(name);
+    },
   });
   const page = {
     probe: async () => faults.probe ?? {
@@ -156,10 +161,19 @@ function world(faults = {}) {
   };
   const deps = {
     say: (text) => said.push(text),
-    startHost: async () => proc('host'),
+    startHost: async () => {
+      hostOutput = faults.early ? `${OUTPUT}${ENDED('wgc')}\n` : OUTPUT;
+      return proc('host');
+    },
     startFlash: async () => proc('flash'),
-    startBrowser: async () => ({
+    newBrowser: () => ({
+      start: async () => {
+        clock += faults.startTakes ?? 0;
+        if (faults.noStart) throw new Error(faults.noStart);
+      },
+      errors: () => ['[1:2] something from Chrome', 'and its last line'],
       open: async (url) => {
+        clock += 1000;
         assert.equal(url, `http://10.1.0.4:5001/?token=${TOKEN}`);
         if (faults.open) throw new Error(faults.open);
         return page;
@@ -174,12 +188,6 @@ function world(faults = {}) {
     now: () => clock,
     secret: () => {},
     firewall: async () => 'Domain True, Public True',
-  };
-  if (faults.early) hostOutput += `${ENDED('wgc')}\n`;
-  const start = deps.startHost;
-  deps.startHost = async (method) => {
-    hostOutput = faults.early ? `${OUTPUT}${ENDED('wgc')}\n` : OUTPUT;
-    return start(method);
   };
   return { deps, said, stopped };
 }
@@ -211,6 +219,7 @@ test('each thing that is judged fails the round, which still stops everything', 
     [{ exits: 'host' }, /ended by itself/],
     [{ exits: 'flash' }, /flash window ended/],
     [{ early: true }, /ended before the page was closed/],
+    [{ noStart: 'Chrome did not report its DevTools address' }, /DevTools address/],
     [{ ended: `${ENDED('wgc')}, last problem: encoder lost` }, /encoder lost/],
     [{ boxes: UNSIZED }, /never sized.*"width":0/],
     [{ boxes: boxes({ ...BOX, width: 4, height: 3 }, { ...BOX, width: 4, height: 3 }) }, /edge of the screen.*"width":4/],
@@ -220,6 +229,8 @@ test('each thing that is judged fails the round, which still stops everything', 
     const failures = await runRound('wgc', deps);
     assert.match(failures.join('\n'), message, JSON.stringify(faults));
     assert.ok(stopped.includes('host'), JSON.stringify(faults));
+    // Where Chrome was started at all.
+    if (!faults.exits) assert.match(said.join('\n'), /Chrome printed[^]*and its last line/, JSON.stringify(faults));
     // A failure comes with what explains it.
     assert.match(said.join('\n'), /the host printed/, JSON.stringify(faults));
   }
@@ -228,6 +239,24 @@ test('each thing that is judged fails the round, which still stops everything', 
   assert.deepEqual(stopped.sort(), ['browser', 'flash', 'host']);
   assert.match(said.join('\n'), /Connecting/);
   assert.match(said.join('\n'), /Firewall/);
+});
+
+test('a program that does not stop fails the round, and the rest is still stopped', async () => {
+  for (const [stuck, message] of [['host', /the host did not stop.*42/], ['flash', /the flash window did not stop.*42/]]) {
+    const { deps, said, stopped } = world({ stuck });
+    const failures = await runRound('wgc', deps);
+    assert.match(failures.join('\n'), message);
+    assert.equal(stopped.length, 2);
+    assert.match(said.join('\n'), /^round wgc done: 1 failed$/m);
+  }
+});
+
+test('the time Chrome takes to start is printed, and is not counted to the first picture', async () => {
+  const { deps, said } = world({ startTakes: 40000 });
+  assert.deepEqual(await runRound('wgc', deps), []);
+  assert.match(said.join('\n'), /^Chrome started in 40\.0 s$/m);
+  assert.match(said.join('\n'), /^first picture 1\.0 s after opening the page/m);
+  assert.doesNotMatch(said.join('\n'), /Chrome printed/);
 });
 
 test('the box is waited for, not read once: the page sizes it after the video has its size', async () => {
@@ -297,4 +326,42 @@ test('an error that nothing catches is filtered like all other output', { skip: 
   assert.match(out, /FAIL windows-chrome:.*boom in <hidden>/);
   assert.ok(!out.includes(root) && !out.includes(process.env.HOME) && !out.includes('abcdefabcdef'), out);
   assert.ok(!out.toLowerCase().includes(userInfo().username.toLowerCase()), out);
+});
+
+// A stand-in for Chrome: prints some lines, after `late` ms its DevTools address, and answers
+// the opening of the WebSocket there.
+function lateChrome(late) {
+  const folder = mkdtempSync(join(tmpdir(), 'tailremote-stand-in-'));
+  const path = join(folder, 'chrome.cjs');
+  writeFileSync(path, `#!${process.execPath}
+const server = require('node:http').createServer();
+server.on('upgrade', (request, socket) => {
+  const accept = require('node:crypto').createHash('sha1')
+    .update(request.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  socket.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: ' + accept + '\\r\\n\\r\\n');
+});
+for (let i = 1; i <= 30; i++) console.error('line ' + i);
+server.listen(0, () => setTimeout(() => console.error('DevTools listening on ws://127.0.0.1:' + server.address().port + '/x'), ${late}));
+`);
+  chmodSync(path, 0o755);
+  return { path, remove: () => rmSync(folder, { recursive: true, force: true }) };
+}
+
+test('a Chrome that is slow to start is waited for, one that stays silent is not for ever', { skip: notLinux }, async () => {
+  assert.equal(START_MS, 60000);
+  for (const [late, startMs, message] of [[500, 20000, null], [20000, 500, /DevTools address after 0\.5 s/]]) {
+    const stand = lateChrome(late);
+    const browser = newChrome(stand.path, { startMs });
+    try {
+      if (message) await assert.rejects(browser.start(), message);
+      else await browser.start();
+      // The last lines only, to tell a fault from slowness.
+      const lines = browser.errors();
+      assert.ok(lines.includes('line 30') && !lines.includes('line 1'), lines.join());
+      assert.ok(lines.length <= 20);
+    } finally {
+      await browser.stop();
+      stand.remove();
+    }
+  }
 });

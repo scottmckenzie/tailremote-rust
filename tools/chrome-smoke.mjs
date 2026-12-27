@@ -2,7 +2,7 @@
 // Usage: node tools/chrome-smoke.mjs 'http://<lan address>:7445/?token=...'
 // The client connects by itself once the page loads, so nothing is clicked.
 // Use the LAN address: the client refuses to view its own PC (`sameDevice`).
-import { findChrome, newChrome } from './chrome.mjs';
+import { START_MS, findChrome, newChrome } from './chrome.mjs';
 
 const WANT_WIDTH = 640;
 const WANT_FRAMES = 60;
@@ -70,7 +70,7 @@ try {
   // A Chrome that hangs must not hang the check.
   ok = await Promise.race([
     run(),
-    sleep(DEADLINE_MS + 15000).then(() => {
+    sleep(START_MS + DEADLINE_MS).then(() => {
       throw new Error('timed out');
     }),
   ]);

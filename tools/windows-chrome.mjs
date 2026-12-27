@@ -11,10 +11,9 @@ import { createServer } from 'node:net';
 import { homedir, hostname, tmpdir, userInfo } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { findChrome } from './chrome.mjs';
-import { STEP_MS, browserFor, redactor, runRound, startProcess, within } from './windows-chrome-round.mjs';
+import { STEP_MS, browserFor, redactor, runRound, startProcess } from './windows-chrome-round.mjs';
 
 const METHODS = ['wgc', 'dxgi'];
-const CHROME_MS = 30000;
 
 const program = process.argv[2] ? resolve(process.argv[2]) : '';
 // One filter for every way out.
@@ -88,16 +87,7 @@ async function main() {
     startHost: async (method) =>
       startProcess(program, ['--port', String(await freePort()), '--capture', method, '--codec', 'h264']),
     startFlash: () => startProcess(program, ['flash']),
-    startBrowser: async () => {
-      const browser = browserFor(chrome);
-      try {
-        await within(browser.start(), CHROME_MS, 'starting Chrome');
-      } catch (e) {
-        await browser.stop();
-        throw e;
-      }
-      return browser;
-    },
+    newBrowser: () => browserFor(chrome),
     screenSize: async () => {
       const [width, height] = await twoNumbers(
         '$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; "$($b.Width) $($b.Height)"',

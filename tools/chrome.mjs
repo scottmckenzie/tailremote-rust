@@ -5,6 +5,11 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+// How long Chrome may take to report its DevTools address. A hang guard: its first start on a
+// fresh Windows machine has taken more than 15 s.
+export const START_MS = 60000;
+const KEPT_LINES = 20; // of Chrome's error output, to say why it failed
+
 const WINDOWS_CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 
 /** `CHROME` wins; else the usual place of the system. Null when there is none. */
@@ -47,7 +52,7 @@ export function stopChild(child, grace) {
  * A Chrome with a profile folder of its own. Call `stop` however `start` ended: it ends the
  * process and removes the folder.
  */
-export function newChrome(chrome) {
+export function newChrome(chrome, { startMs = START_MS } = {}) {
   const profile = mkdtempSync(join(tmpdir(), 'tailremote-chrome-'));
   let child;
   let ws;
@@ -55,6 +60,10 @@ export function newChrome(chrome) {
   let nextId = 1;
   const problems = []; // uncaught page exceptions
   const notes = []; // console errors and log errors
+  // Whole lines, so that nothing is cut where the filter would no longer know it.
+  const printed = [];
+  let unfinished = '';
+  const errors = () => [...printed, ...(unfinished ? [unfinished] : [])].slice(-KEPT_LINES);
 
   function send(method, params = {}, sessionId) {
     return new Promise((resolve, reject) => {
@@ -68,7 +77,10 @@ export function newChrome(chrome) {
     // Chrome prints "DevTools listening on ws://127.0.0.1:PORT/devtools/browser/ID" to stderr.
     return new Promise((resolve, reject) => {
       let text = '';
-      const timer = setTimeout(() => reject(new Error('Chrome did not report its DevTools address')), 15000);
+      const timer = setTimeout(
+        () => reject(new Error(`Chrome did not report its DevTools address after ${startMs / 1000} s`)),
+        startMs,
+      );
       child.stderr.on('data', (d) => {
         text += d;
         const m = text.match(/DevTools listening on (ws:\/\/\S+)/);
@@ -117,6 +129,13 @@ export function newChrome(chrome) {
     );
     // Without this listener a bad CHROME path would crash Node before the cleanup.
     spawnFailed.catch(() => {});
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (d) => {
+      const lines = (unfinished + d).split(/\r?\n/);
+      unfinished = lines.pop();
+      printed.push(...lines);
+      printed.splice(0, printed.length - KEPT_LINES);
+    });
     const wsUrl = await Promise.race([readPort(), spawnFailed]);
     ws = new WebSocket(wsUrl);
     await new Promise((resolve, reject) => {
@@ -165,5 +184,5 @@ export function newChrome(chrome) {
     rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 
-  return { start, open, stop, problems, notes };
+  return { start, open, stop, errors, problems, notes };
 }

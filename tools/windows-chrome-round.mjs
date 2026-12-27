@@ -3,7 +3,7 @@
 // that tests can stand in for it.
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { newChrome, stopChild } from './chrome.mjs';
+import { START_MS, newChrome, stopChild } from './chrome.mjs';
 
 const PLACES = [0.1, 0.9, 0.5]; // along both sides of the screen; the middle last, where the pointer starts
 const POINTER_OFF = 2; // pixels
@@ -207,6 +207,7 @@ export function browserFor(chrome) {
     start: () => browser.start(),
     open,
     stop: () => browser.stop(),
+    errors: browser.errors,
     problems: browser.problems,
     notes: browser.notes,
   };
@@ -257,7 +258,12 @@ export async function runRound(method, deps) {
     await sleep(REPAINT_MS);
     await until(0, () => true); // neither program has ended while it repainted
 
-    browser = await deps.startBrowser();
+    // Kept before it is started, so that what a failed start printed can be shown.
+    browser = deps.newBrowser();
+    const starting = now();
+    // Longer than Chrome's own limit, whose message says more.
+    await step(browser.start(), 'starting Chrome', START_MS + 10000);
+    say(`Chrome started in ${((now() - starting) / 1000).toFixed(1)} s`);
     const opened = now();
     page = await step(browser.open(link.url, size), 'opening the page', CHROME_MS);
     const picture = await until(PICTURE_MS, async () => {
@@ -328,11 +334,22 @@ export async function runRound(method, deps) {
   }
 
   for (const problem of browser?.problems ?? []) fail(problem);
+  // Read while the browser is still there.
+  if (failures.length && page) state = await step(page.probe(), 'the state of the video').catch(() => state);
+  // Before the report, so that a program that does not stop is a failure like any other.
+  for (const [name, program] of [['the flash window', flash], ['the host', host]]) {
+    try {
+      await program?.stop();
+    } catch (e) {
+      fail(`${name} did not stop: ${e.message}`);
+    }
+  }
   if (failures.length) {
-    if (page) state = await step(page.probe(), 'the state of the video').catch(() => state);
     say(`the video element and the connection: ${state ? JSON.stringify(state) : 'never seen'}`);
     say(`the connection text of the page: ${state?.connectionText || '(none shown)'}`);
     for (const note of browser?.notes ?? []) say(`page: ${note}`);
+    const chromes = browser?.errors() ?? [];
+    if (chromes.length) say(`---- Chrome printed (last lines) ----\n${chromes.join('\n')}\n---- end ----`);
     if (page && !pictured) {
       const profiles = await step(deps.firewall(), 'the firewall').catch((e) => e.message);
       say(`Windows Firewall may be in the way if the connection never came up; profiles enabled: ${profiles}`);
@@ -340,12 +357,11 @@ export async function runRound(method, deps) {
     say(`---- the host printed ----\n${host?.output() || '(nothing)'}\n---- end ----`);
     if (flash?.output()) say(`the flash window printed: ${flash.output()}`);
   }
-  for (const part of [browser, flash, host]) {
-    try {
-      await part?.stop();
-    } catch (e) {
-      say(`could not clean up: ${e.message}`);
-    }
+  try {
+    await browser?.stop();
+  } catch (e) {
+    // Chrome is not what is tested here.
+    say(`could not clean up Chrome: ${e.message}`);
   }
   // The workflow looks for this line of each method: a log without it must not pass.
   say(`round ${method} done: ${failures.length} failed`);
