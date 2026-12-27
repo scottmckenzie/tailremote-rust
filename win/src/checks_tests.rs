@@ -579,7 +579,9 @@ fn never_more_than_three_devices_are_lost_in_a_minute() {
         random % n
     };
     let (mut worst, mut skipped, mut waited) = (0, 0, 0);
-    for round in 0..150 {
+    // Every check is a thread, and in Wine these are slow to start and end. Linux does it all.
+    let rounds = if cfg!(windows) { 33 } else { 150 };
+    for round in (0..).take(rounds) {
         // From a driver that never fails to one that always does.
         let bad = round % 11;
         let (text, pc) = report(|report, pc| {
@@ -624,7 +626,11 @@ fn never_more_than_three_devices_are_lost_in_a_minute() {
         assert!(lost == 0 || text.lines().last().unwrap().contains(&closing));
         assert_eq!(text.contains("lost in all"), lost > 0);
     }
-    assert!(worst == 3 && skipped > 100 && waited > 100);
+    let some = rounds * 2 / 3;
+    assert!(
+        worst == 3 && skipped > some && waited > some,
+        "{worst}, {skipped}, {waited}"
+    );
 }
 
 #[test]
