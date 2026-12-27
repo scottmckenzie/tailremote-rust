@@ -119,6 +119,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: tools/windows-tests.sh
         timeout-minutes: 30
+      # The screen in headless Chrome and a click back, with the program that the step before
+      # built. Takes about 3 minutes.
+      - name: The whole way with Chrome
+        if: ${{ !cancelled() }}
+        run: node tools/windows-chrome.mjs target/quick/tailremote.exe 2>&1 | tee windows-chrome-output.txt
+        timeout-minutes: 10
       - name: Keep the self-test report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -127,5 +133,6 @@ jobs:
           path: |
             selftest-report.txt
             selftest-output.txt
+            windows-chrome-output.txt
           if-no-files-found: warn
           retention-days: 30

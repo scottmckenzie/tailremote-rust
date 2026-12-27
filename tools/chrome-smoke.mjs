@@ -2,10 +2,7 @@
 // Usage: node tools/chrome-smoke.mjs 'http://<lan address>:7445/?token=...'
 // The client connects by itself once the page loads, so nothing is clicked.
 // Use the LAN address: the client refuses to view its own PC (`sameDevice`).
-import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { findChrome, newChrome } from './chrome.mjs';
 
 const WANT_WIDTH = 640;
 const WANT_FRAMES = 60;
@@ -18,14 +15,6 @@ if (!url) {
   process.exit(2);
 }
 
-function findChrome() {
-  if (process.env.CHROME) return process.env.CHROME;
-  for (const name of ['google-chrome-stable', 'google-chrome']) {
-    if (spawnSync('which', [name], { stdio: 'ignore' }).status === 0) return name;
-  }
-  return null;
-}
-
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const chrome = findChrome();
@@ -34,54 +23,10 @@ if (!chrome) {
   process.exit(2);
 }
 
-const profile = mkdtempSync(join(tmpdir(), 'tailremote-chrome-'));
-let child;
-let ws;
-let pending = new Map();
-let nextId = 1;
-const problems = []; // uncaught page exceptions: these fail the check
-const notes = []; // console errors and log errors: shown, but they do not fail it
+const browser = newChrome(chrome);
+// Page exceptions fail the check; console and log errors are shown but do not.
+const { problems, notes } = browser;
 let last = {};
-
-function send(method, params = {}, sessionId) {
-  return new Promise((resolve, reject) => {
-    const id = nextId++;
-    pending.set(id, { resolve, reject });
-    ws.send(JSON.stringify({ id, method, params, sessionId }));
-  });
-}
-
-async function readPort() {
-  // Chrome prints "DevTools listening on ws://127.0.0.1:PORT/devtools/browser/ID" to stderr.
-  return new Promise((resolve, reject) => {
-    let text = '';
-    const timer = setTimeout(() => reject(new Error('Chrome did not report its DevTools address')), 15000);
-    child.stderr.on('data', (d) => {
-      text += d;
-      const m = text.match(/DevTools listening on (ws:\/\/\S+)/);
-      if (m) {
-        clearTimeout(timer);
-        resolve(m[1]);
-      }
-    });
-    child.on('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chrome exited early (code ${code})`));
-    });
-  });
-}
-
-function onEvent(msg) {
-  if (msg.method === 'Runtime.exceptionThrown') {
-    const d = msg.params.exceptionDetails;
-    problems.push(`page exception: ${d.exception?.description ?? d.text}`);
-  } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
-    const text = msg.params.args.map((a) => a.value ?? a.description ?? '').join(' ');
-    notes.push(`console error: ${text}`);
-  } else if (msg.method === 'Log.entryAdded' && msg.params.entry.level === 'error') {
-    notes.push(`log error: ${msg.params.entry.text} ${msg.params.entry.url ?? ''}`);
-  }
-}
 
 const PROBE = `(() => {
   const v = document.getElementById('screen');
@@ -92,64 +37,23 @@ const PROBE = `(() => {
            title: document.title };
 })()`;
 
-async function probe(sessionId) {
-  const r = await send('Runtime.evaluate', { expression: PROBE, returnByValue: true }, sessionId);
+async function probe(page) {
+  const r = await page.send('Runtime.evaluate', { expression: PROBE, returnByValue: true });
   return r.result.value ?? {};
 }
 
 async function run() {
-  child = spawn(
-    chrome,
-    [
-      '--headless=new',
-      '--remote-debugging-port=0',
-      `--user-data-dir=${profile}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--autoplay-policy=no-user-gesture-required',
-      // Linux CI boxes often lack a sandbox-capable kernel setup.
-      ...(process.env.CHROME_NO_SANDBOX ? ['--no-sandbox'] : []),
-      'about:blank',
-    ],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
-  );
-  const spawnFailed = new Promise((_, reject) =>
-    child.on('error', (e) => reject(new Error(`cannot start Chrome (${chrome}): ${e.message}`))),
-  );
-  // Without this listener a bad CHROME path would crash Node before the cleanup.
-  spawnFailed.catch(() => {});
-  const wsUrl = await Promise.race([readPort(), spawnFailed]);
-  ws = new WebSocket(wsUrl);
-  await new Promise((resolve, reject) => {
-    ws.onopen = resolve;
-    ws.onerror = () => reject(new Error('Cannot connect to Chrome DevTools'));
-  });
-  ws.onmessage = (e) => {
-    const msg = JSON.parse(e.data);
-    if (msg.id && pending.has(msg.id)) {
-      const p = pending.get(msg.id);
-      pending.delete(msg.id);
-      msg.error ? p.reject(new Error(msg.error.message)) : p.resolve(msg.result);
-    } else {
-      onEvent(msg);
-    }
-  };
-
-  const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
-  const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
-  await send('Runtime.enable', {}, sessionId);
-  await send('Log.enable', {}, sessionId);
-  await send('Page.enable', {}, sessionId);
-  await send('Page.navigate', { url }, sessionId);
+  await browser.start();
+  const page = await browser.open(url);
 
   const start = Date.now();
   // Wait for the picture, then count frames over a fixed window.
   while (Date.now() - start < DEADLINE_MS) {
-    last = await probe(sessionId);
+    last = await probe(page);
     if (last.videoWidth === WANT_WIDTH) {
       const before = last.frames;
       await sleep(WINDOW_MS);
-      last = await probe(sessionId);
+      last = await probe(page);
       const gained = last.frames - before;
       last.gained = gained;
       if (gained >= WANT_FRAMES && problems.length === 0) return true;
@@ -173,23 +77,7 @@ try {
 } catch (e) {
   problems.push(`script error: ${e.message}`);
 } finally {
-  try {
-    ws?.close();
-  } catch {}
-  if (child && child.exitCode === null) {
-    child.kill('SIGTERM');
-    await new Promise((r) => {
-      const t = setTimeout(() => {
-        child.kill('SIGKILL');
-        r();
-      }, 3000);
-      child.on('exit', () => {
-        clearTimeout(t);
-        r();
-      });
-    });
-  }
-  rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  await browser.stop();
 }
 
 if (ok) {

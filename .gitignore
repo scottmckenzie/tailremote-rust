@@ -2,3 +2,4 @@
 /dist
 .claude/
 /selftest-*.txt
+/windows-chrome-output.txt

@@ -1,0 +1,220 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { findChrome } from '../tools/chrome.mjs';
+import {
+  redactor, findLink, targets, aim, judgeSize, judgePointer, judgeClicks, judgeSession,
+  runRound, startProcess,
+} from '../tools/windows-chrome.mjs';
+
+// The logic of tools/windows-chrome.mjs, with stand-ins for Windows, the program and Chrome.
+const TOKEN = 'Zm9vYmFyLXRva2VuLTEyMw';
+const OUTPUT = `tailremote 0.1.0 is listening on port 5001.
+Open one of these links in a browser:
+  http://127.0.0.1:5001/?token=${TOKEN}
+  http://10.1.0.4:5001/?token=${TOKEN}
+  http://172.20.0.1:5001/?token=${TOKEN}
+A link works once. Restarting tailremote gives a new one.
+`;
+const ENDED = (capture, encoder = 'H264 Encoder MFT') =>
+  `    12.0s session ab12 ended, whole session of 9.0 s, 120 frames: 13.3 fps, dropped 0, ` +
+  `estimate 9.0 Mbps, codec H264, encoder ${encoder}, capture ${capture}`;
+const CLICKS = { count: 100, missed: 0, p50: 40, p95: 60, values: [] };
+
+test('Chrome: CHROME wins, then the known places of each system', () => {
+  const here = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+  assert.equal(findChrome({ env: { CHROME: 'mine' }, platform: 'win32', exists: () => true }), 'mine');
+  assert.equal(findChrome({ env: {}, platform: 'win32', exists: (p) => p === here }), here);
+  assert.equal(findChrome({ env: {}, platform: 'win32', exists: () => false }), null);
+  assert.equal(findChrome({ env: {}, platform: 'linux', onPath: (n) => n === 'google-chrome' }), 'google-chrome');
+  assert.equal(findChrome({ env: {}, platform: 'linux', onPath: () => false }), null);
+});
+
+test('the link with the LAN address is read, and only from complete lines', () => {
+  assert.equal(findLink(OUTPUT).url, `http://10.1.0.4:5001/?token=${TOKEN}`);
+  assert.equal(findLink(OUTPUT.replace(/\n/g, '\r\n')).url, `http://10.1.0.4:5001/?token=${TOKEN}`);
+  assert.equal(findLink(OUTPUT).token, TOKEN);
+  // Half a token must not be used, and the list is only complete with the line after it.
+  assert.equal(findLink(OUTPUT.slice(0, OUTPUT.indexOf('A link') - 5)), null);
+  // Loopback alone is no LAN address.
+  const own = findLink(`  http://127.0.0.1:5001/?token=${TOKEN}\nA link works once.\n`);
+  assert.equal(own.url, null);
+});
+
+test('nothing printed holds the token, the user or the path of the program', () => {
+  const clean = redactor(['D:\\a\\secretdir\\target\\quick', 'C:\\Users\\someone', 'someone']);
+  clean.add(TOKEN);
+  const text = clean(
+    `${OUTPUT}log error: http://10.1.0.4:5001/?token=other123&x=1 and bare ${TOKEN}\n` +
+      'cannot open D:\\a\\secretdir\\target\\quick\\tailremote-report.txt, d:/a/secretdir/target/quick/x, ' +
+      'C:\\Users\\SomeOne\\AppData\\y',
+  );
+  assert.ok(!text.includes(TOKEN) && !text.includes('other123'), text);
+  assert.ok(!/someone/i.test(text), text);
+  assert.ok(!/secretdir/i.test(text), text);
+  assert.ok(text.includes('http://10.1.0.4:5001/?token=<hidden>&x=1'), text);
+});
+
+test('the three places are near two opposite corners and the middle', () => {
+  const places = targets({ width: 1024, height: 768 });
+  assert.deepEqual(places, [{ x: 102, y: 77 }, { x: 921, y: 690 }, { x: 512, y: 384 }]);
+});
+
+test('the point on the page and the pixel the host will make of it agree', () => {
+  const size = { width: 1024, height: 768 };
+  for (const frame of [
+    { left: 0, top: 0, width: 1024, height: 768 },
+    { left: 13.5, top: 0, width: 800, height: 600 },
+  ]) {
+    for (const want of targets(size)) {
+      const { client, expected } = aim(frame, size, want);
+      assert.ok(Number.isInteger(client.x) && Number.isInteger(client.y));
+      // As the page and then the host compute it.
+      const x = (client.x - frame.left) / (frame.width - 1);
+      const y = (client.y - frame.top) / (frame.height - 1);
+      assert.deepEqual(expected, { x: Math.round(x * 1023), y: Math.round(y * 767) });
+      assert.ok(Math.abs(expected.x - want.x) <= 2 && Math.abs(expected.y - want.y) <= 2);
+    }
+  }
+});
+
+test('what is judged', () => {
+  const screen = { width: 1024, height: 768 };
+  assert.equal(judgeSize({ videoWidth: 1024, videoHeight: 768 }, screen), null);
+  assert.match(judgeSize({ videoWidth: 800, videoHeight: 600 }, screen), /800x600.*1024x768/);
+
+  const want = { x: 100, y: 100 };
+  assert.equal(judgePointer(want, { x: 102, y: 98 }), null);
+  assert.match(judgePointer(want, { x: 103, y: 100 }), /103,100/);
+  assert.match(judgePointer(want, { x: 100, y: 97 }), /100,97/);
+  assert.match(judgePointer(want, null), /not known/);
+
+  assert.equal(judgeClicks({ ...CLICKS, count: 60, missed: 40 }), null);
+  assert.match(judgeClicks({ ...CLICKS, count: 59, missed: 41 }), /59 of 100/);
+  assert.match(judgeClicks({ refused: 'no picture' }), /refused: no picture/);
+  assert.match(judgeClicks(undefined), /no result/);
+  // A slow machine is no fault.
+  assert.equal(judgeClicks({ ...CLICKS, p50: 900, p95: 2000 }), null);
+
+  assert.equal(judgeSession(ENDED('wgc'), 'wgc'), null);
+  assert.match(judgeSession(ENDED('dxgi'), 'wgc'), /capture wgc/);
+  assert.match(judgeSession(ENDED('wgc', 'NVIDIA H.264 Encoder MFT'), 'wgc'), /software/);
+  assert.match(judgeSession(undefined, 'wgc'), /no line/);
+  assert.equal(judgeSession(`${ENDED('wgc')}, last problem: x`, 'wgc'), null);
+});
+
+// Everything a round touches. `faults` breaks one part of it.
+function world(faults = {}) {
+  const said = [];
+  const stopped = [];
+  let pointer = { x: 512, y: 384 };
+  let hostOutput = OUTPUT;
+  let clock = 0;
+  const size = { width: 1024, height: 768 };
+  const proc = (name) => ({
+    output: () => (name === 'host' ? hostOutput : ''),
+    exited: () => (faults.exits === name ? 3 : null),
+    stop: async () => void stopped.push(name),
+  });
+  const page = {
+    probe: async () => faults.probe ?? {
+      videoWidth: size.width, videoHeight: size.height, readyState: 4, connectionShown: false, connectionText: '',
+    },
+    frame: async () => ({ left: 0, top: 0, width: size.width, height: size.height }),
+    at: async () => 'div#stage (inside the stage)',
+    move: async ({ x, y }) => {
+      if (!faults.deaf) pointer = { x, y };
+    },
+    clickTest: async () => {
+      if (faults.clickThrows) throw new Error('boom in the page');
+      return faults.clicks ?? CLICKS;
+    },
+    close: async () => {
+      if (!faults.silent) hostOutput += `${faults.ended ?? ENDED('wgc')}\n`;
+    },
+  };
+  const deps = {
+    say: (text) => said.push(text),
+    startHost: async () => proc('host'),
+    startFlash: async () => proc('flash'),
+    startBrowser: async () => ({
+      open: async (url) => {
+        assert.equal(url, `http://10.1.0.4:5001/?token=${TOKEN}`);
+        if (faults.open) throw new Error(faults.open);
+        return page;
+      },
+      problems: faults.problems ?? [],
+      notes: [],
+      stop: async () => void stopped.push('browser'),
+    }),
+    screenSize: async () => size,
+    pointer: async () => pointer,
+    sleep: async (ms) => void (clock += ms),
+    now: () => clock,
+    secret: () => {},
+    firewall: async () => 'Domain True, Public True',
+  };
+  return { deps, said, stopped };
+}
+
+test('a good round: nothing fails, everything is stopped', async () => {
+  const { deps, said, stopped } = world();
+  assert.deepEqual(await runRound('wgc', deps), []);
+  assert.deepEqual(stopped.sort(), ['browser', 'flash', 'host']);
+  const all = said.join('\n');
+  assert.match(all, /first picture/);
+  assert.match(all, /"count":100/);
+  assert.match(all, /session ab12 ended/);
+});
+
+test('each thing that is judged fails the round, which still stops everything', async () => {
+  const cases = [
+    [{ probe: { videoWidth: 0, readyState: 0, connectionShown: true, connectionText: 'Connecting' } }, /no picture/],
+    [{ probe: { videoWidth: 800, videoHeight: 600, readyState: 4, connectionShown: false } }, /800x600/],
+    [{ deaf: true }, /pointer/],
+    [{ clicks: { refused: 'grey' } }, /refused: grey/],
+    [{ clicks: { ...CLICKS, count: 10, missed: 90 } }, /10 of 100/],
+    [{ clickThrows: true }, /boom in the page/],
+    [{ problems: ['page exception: bad'] }, /page exception: bad/],
+    [{ silent: true }, /no line about the session/],
+    [{ ended: ENDED('dxgi') }, /capture wgc/],
+    [{ open: 'net::ERR_CONNECTION_TIMED_OUT' }, /ERR_CONNECTION_TIMED_OUT/],
+    [{ exits: 'host' }, /ended by itself/],
+    [{ exits: 'flash' }, /flash window ended/],
+  ];
+  for (const [faults, message] of cases) {
+    const { deps, said, stopped } = world(faults);
+    const failures = await runRound('wgc', deps);
+    assert.match(failures.join('\n'), message, JSON.stringify(faults));
+    assert.ok(stopped.includes('host'), JSON.stringify(faults));
+    // A failure comes with what explains it.
+    assert.match(said.join('\n'), /the host printed/, JSON.stringify(faults));
+  }
+  const { deps, said, stopped } = world({ probe: { videoWidth: 0, connectionShown: true, connectionText: 'Connecting' } });
+  await runRound('wgc', deps);
+  assert.deepEqual(stopped.sort(), ['browser', 'flash', 'host']);
+  assert.match(said.join('\n'), /Connecting/);
+  assert.match(said.join('\n'), /Firewall/);
+});
+
+test('the page that takes this machine for its own is named', async () => {
+  const { deps, said } = world({
+    probe: { videoWidth: 0, connectionShown: true, connectionText: 'This is your own desktop. Choose another.' },
+  });
+  await runRound('wgc', deps);
+  assert.match(said.join('\n'), /takes this machine for its own/);
+});
+
+test('a real process is read while it runs and is gone after stop', async () => {
+  const code = `console.log('ready'); console.error('warned'); setInterval(() => {}, 1000)`;
+  const proc = await startProcess(process.execPath, ['-e', code]);
+  const end = Date.now() + 10000;
+  while (!(proc.output().includes('ready') && proc.output().includes('warned')) && Date.now() < end) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.match(proc.output(), /ready/);
+  assert.match(proc.output(), /warned/);
+  assert.equal(proc.exited(), null);
+  await proc.stop();
+  assert.notEqual(proc.exited(), null);
+  await assert.rejects(startProcess('/nonexistent/program', []), /cannot start/);
+});
