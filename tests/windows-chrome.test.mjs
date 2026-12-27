@@ -21,7 +21,7 @@ A link works once. Restarting tailremote gives a new one.
 `;
 const ENDED = (capture, encoder = 'H264 Encoder MFT') =>
   `    12.0s session ab12 ended, whole session of 9.0 s, 120 frames: 13.3 fps, dropped 0, ` +
-  `estimate 9.0 Mbps, codec H264, encoder ${encoder}, capture ${capture}`;
+  `estimate 9.0 Mbps, codec H264, encoder ${encoder}, 1 picture at a time, capture ${capture}`;
 const EXPECTED = 'this graphics card has no video support, so it cannot encode in hardware';
 const CLICKS = { count: 100, missed: 0, p50: 40, p95: 60, values: [] };
 
