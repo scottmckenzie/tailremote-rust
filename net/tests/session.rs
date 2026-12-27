@@ -511,6 +511,28 @@ fn text_arrives_although_the_thread_was_busy() {
 }
 
 #[test]
+fn no_video_after_the_goodbye() {
+    let manual = Arc::new(Manual::default());
+    manual.busy.store(true, Ordering::SeqCst);
+    let (session, mut viewer, sink) = connect_manual(&manual);
+    session.update(StreamUpdate {
+        fps: Some(30),
+        max_bitrate: None,
+        show_cursor: None,
+    });
+    assert!(wait_for(|| manual.told().last().unwrap() == "fps 30"));
+    // The busy thread finds the goodbye first and the frame behind it.
+    session.close(Some("session-replaced"));
+    sink.frame(frame(VideoCodec::H264, picture(100), Instant::now()));
+    manual.busy.store(false, Ordering::SeqCst);
+    assert!(viewer.run_until(PATIENCE, |v| v.host_hung_up));
+    assert_eq!(viewer.texts, ["session-replaced"]);
+    assert!(viewer.frames.is_empty(), "video after the goodbye");
+    // The frame that stayed behind is given up with the session.
+    assert!(wait_for(|| sink.backlog() == 0));
+}
+
+#[test]
 fn close_is_quick_and_repeatable() {
     let spy = Spy::new();
     let (session, mut viewer) = connect(spy.clone());

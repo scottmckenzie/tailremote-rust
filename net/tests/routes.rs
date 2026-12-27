@@ -423,8 +423,14 @@ fn another_client_replaces_the_session_and_tells_it() {
     let cookie = rig.login();
     let (mut old_viewer, old) = rig.open(&cookie, "phone");
     old_viewer.settle();
-    let (_new_viewer, new) = rig.open(&cookie, "laptop");
-    assert!(old_viewer.run_until(PATIENCE, |v| !v.texts.is_empty()));
+    let (mut new_viewer, new) = rig.open(&cookie, "laptop");
+    new_viewer.settle();
+    new_viewer.play(10);
+    assert!(new_viewer.frames[0].is_keyframe());
+
+    // That the old viewer gets nothing new is in session.rs, where the order is fixed: here a frame
+    // that was on its way can arrive after the text.
+    assert!(old_viewer.run_until(PATIENCE, |v| v.host_hung_up));
     assert_eq!(old_viewer.texts, ["session-replaced"]);
     assert_closed(&rig.stats(&cookie, &old));
     assert_eq!(rig.stats(&cookie, &new).status, 200);

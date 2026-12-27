@@ -508,7 +508,9 @@ impl Session {
     }
 
     fn send_frames(&mut self) -> Result<(), End> {
+        // A viewer that was told goodbye gets no more video.
         while self.unsent.is_none()
+            && self.closing.is_none()
             && let Some((frame, ticket)) = self.frames.pop_front()
         {
             let pt = self.payload_types.get(frame.codec).ok_or_else(|| {
