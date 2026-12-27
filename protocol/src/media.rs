@@ -152,5 +152,20 @@ mod tests {
             &[0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1]
         ));
         assert!(!has_parameter_sets(H264, &[]));
+
+        // One of them is missing.
+        for (codec, sets) in [(H264, &[0x67, 0x68][..]), (H265, &[0x40, 0x42, 0x44])] {
+            let stream = |types: &[u8]| types.iter().flat_map(|t| [0, 0, 1, *t, 1]).collect();
+            let all: Vec<u8> = stream(sets);
+            assert!(has_parameter_sets(codec, &all));
+            for missing in sets {
+                let rest: Vec<u8> = sets.iter().copied().filter(|t| t != missing).collect();
+                let mut data: Vec<u8> = stream(&rest);
+                assert!(!has_parameter_sets(codec, &data), "{missing:#x}");
+                // Nothing comes after the last start code.
+                data.extend([0, 0, 1]);
+                assert!(!has_parameter_sets(codec, &data), "{missing:#x}");
+            }
+        }
     }
 }
