@@ -206,7 +206,13 @@ impl SessionHandle {
     /// Makes sends behave as if the socket were full.
     #[cfg(feature = "fake")]
     pub fn pause_sending(&self, pause: bool) {
-        self.post.send(Message::Pause(pause));
+        self.pause_sending_after(if pause { 0 } else { usize::MAX });
+    }
+
+    /// The same as soon as so many packets have left.
+    #[cfg(feature = "fake")]
+    pub fn pause_sending_after(&self, packets: usize) {
+        self.post.send(Message::Room(packets));
     }
 
     /// Makes one send find the socket full. Only the socket can tell the session

@@ -878,6 +878,26 @@ fn a_huge_frame_arrives_whole() {
     assert!(viewer.run_until(PATIENCE, |_| sink.backlog() == 0));
 }
 
+/// Otherwise the encoder would go on while old packets queue up.
+#[test]
+fn a_frame_stays_in_the_backlog_until_its_last_packet_has_left() {
+    let manual = Arc::new(Manual::default());
+    let (session, mut viewer, sink) = connect_manual(&manual);
+    session.pause_sending_after(50);
+    viewer.largest_datagram = 0;
+    let data = picture(400_000);
+    sink.frame(frame(VideoCodec::H264, data.clone(), Instant::now()));
+    // Only pictures have such large packets, and this one has hundreds of them.
+    assert!(viewer.run_until(PATIENCE, |v| v.largest_datagram > 1000));
+    viewer.run_for(100 * MS);
+    assert_eq!(sink.backlog(), 1);
+    assert!(viewer.frames.is_empty());
+    session.pause_sending(false);
+    assert!(viewer.run_until(PATIENCE, |v| !v.frames.is_empty()));
+    assert_eq!(viewer.frames[0].data[..], data[..]);
+    assert!(viewer.run_until(PATIENCE, |_| sink.backlog() == 0));
+}
+
 #[test]
 fn updates_reach_encoder() {
     let manual = Arc::new(Manual::default());

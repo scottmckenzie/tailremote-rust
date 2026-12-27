@@ -62,7 +62,7 @@ pub(super) enum Message {
     Update(StreamUpdate),
     Close(Option<&'static str>),
     #[cfg(feature = "fake")]
-    Pause(bool),
+    Room(usize),
     #[cfg(feature = "fake")]
     FillOnce,
 }
@@ -259,8 +259,9 @@ pub(super) struct Session {
     /// The packet the socket had no room for. `str0m` must not be touched until
     /// it is sent, or packets would leave out of order.
     unsent: Option<Transmit>,
+    /// So many packets still go before the socket is full.
     #[cfg(feature = "fake")]
-    paused: bool,
+    room: usize,
     /// The next send finds the socket full.
     #[cfg(feature = "fake")]
     full_once: bool,
@@ -305,7 +306,7 @@ impl Session {
             looked: now,
             unsent: None,
             #[cfg(feature = "fake")]
-            paused: false,
+            room: usize::MAX,
             #[cfg(feature = "fake")]
             full_once: false,
             mid: p.mid,
@@ -433,7 +434,7 @@ impl Session {
                     }
                 }
                 #[cfg(feature = "fake")]
-                Message::Pause(paused) => self.paused = paused,
+                Message::Room(packets) => self.room = packets,
                 #[cfg(feature = "fake")]
                 Message::FillOnce => self.full_once = true,
             }
@@ -559,8 +560,10 @@ impl Session {
 
     fn send(&mut self, packet: &Transmit) -> io::Result<usize> {
         #[cfg(feature = "fake")]
-        if self.paused || std::mem::take(&mut self.full_once) {
+        if self.room == 0 || std::mem::take(&mut self.full_once) {
             return Err(ErrorKind::WouldBlock.into());
+        } else if self.room < usize::MAX {
+            self.room -= 1;
         }
         self.link
             .socket
