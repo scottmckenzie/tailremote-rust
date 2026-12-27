@@ -9,7 +9,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir, hostname, tmpdir, userInfo } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { findChrome } from './chrome.mjs';
 import { STEP_MS, browserFor, redactor, runRound, startProcess } from './windows-chrome-round.mjs';
 
@@ -100,15 +100,18 @@ async function main() {
     },
     firewall: () => powershell('(Get-NetFirewallProfile | ForEach-Object { "$($_.Name) $($_.Enabled)" }) -join ", "'),
   };
+  // By the folder that cargo put the program in; the path itself is not printed.
+  const build = `${basename(dirname(program))} build`;
+  say(`windows-chrome: testing the ${build}`);
   const failed = [];
   for (const method of METHODS) {
     for (const failure of await runRound(method, deps)) failed.push(`${method}: ${failure}`);
   }
   if (failed.length) {
-    say(`FAIL windows-chrome:\n${failed.map((f) => `  ${f}`).join('\n')}`);
+    say(`FAIL windows-chrome (${build}):\n${failed.map((f) => `  ${f}`).join('\n')}`);
     process.exit(1);
   }
-  say('windows-chrome: ok');
+  say(`windows-chrome: ok (${build})`);
   process.exit(0);
 }
 

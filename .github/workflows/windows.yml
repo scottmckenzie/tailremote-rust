@@ -114,19 +114,31 @@ jobs:
         with:
           path: target
           key: target-windows-${{ hashFiles('Cargo.lock', 'Cargo.toml', '*/Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml') }}
-      # The script builds the tests again (nothing to do now), then the program as it ships.
+      # The script builds the tests again (nothing to do now), then the program without link-time
+      # optimisation and runs its self-test.
       - name: Tests and self-test
         if: ${{ !cancelled() }}
         run: tools/windows-tests.sh
         timeout-minutes: 30
-      # The screen in headless Chrome and a click back, with the program that the step before
-      # built. Takes about 3 minutes.
+      # The program as the user gets it: the checks so far ran the quick build. An older one
+      # must not be left for the next step to test when this build fails.
+      - name: Build the program as it ships
+        if: ${{ !cancelled() }}
+        run: |
+          rm -f target/release/tailremote.exe
+          cargo build --release --locked --bin tailremote
+        timeout-minutes: 20
+      # Its self-test, then the screen in headless Chrome and a click back. Takes about 3 minutes.
+      # Both run even when the first fails, so that the log shows everything.
       - name: The whole way with Chrome
         if: ${{ !cancelled() }}
         run: |
-          node tools/windows-chrome.mjs target/quick/tailremote.exe 2>&1 | tee windows-chrome-output.txt
+          selftest=0
+          tools/windows-tests.sh --selftest target/release/tailremote.exe || selftest=$?
+          node tools/windows-chrome.mjs target/release/tailremote.exe 2>&1 | tee windows-chrome-output.txt
           # A step that ran nothing must not pass.
           for method in wgc dxgi; do grep -q "^round $method done: " windows-chrome-output.txt; done
+          [ "$selftest" -eq 0 ]
         timeout-minutes: 15
       - name: Keep the self-test report
         if: ${{ !cancelled() }}
@@ -136,6 +148,8 @@ jobs:
           path: |
             selftest-report.txt
             selftest-output.txt
+            selftest-release-report.txt
+            selftest-release-output.txt
             windows-chrome-output.txt
           if-no-files-found: warn
           retention-days: 30

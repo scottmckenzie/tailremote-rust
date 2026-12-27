@@ -311,6 +311,8 @@ test('the command runs both rounds and says so', { skip: notLinux }, () => {
   const run = command([process.execPath]);
   const out = run.stdout + run.stderr;
   assert.equal(run.status, 1, out);
+  assert.match(out, /^windows-chrome: testing the \S+ build$/m);
+  assert.match(out, /^FAIL windows-chrome \(\S+ build\):$/m);
   assert.match(out, /^round wgc done: 1 failed$/m);
   assert.match(out, /^round dxgi done: 1 failed$/m);
   assert.match(out, /PowerShell/);
