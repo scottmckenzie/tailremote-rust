@@ -286,14 +286,16 @@ pub struct Suspect {
 /// - Not remembered is a capture that fails while the display may still be waking up.
 /// - An encoder that loses the graphics device with its first picture has failed. One that loses it
 ///   when it is opened, also if it does not open then, or after it gave pictures, has failed the
-///   second time that this happens within `REMEMBERED`. It does not count if the encoder was opened `REMEMBERED` ago or longer: a
-///   game that crashes and a new driver end the device as well. The time is that long because an
-///   encoder that does it every other minute is of no use either.
+///   second time that this happens within `REMEMBERED`. It does not count if the encoder was
+///   opened `REMEMBERED` ago or longer: a game that crashes and a new driver end the device as
+///   well. The time is that long because an encoder that does it every other minute is of no use
+///   either.
 /// - Whatever the cause, over all streams: after `MOST_LOST` lost devices within `LOST_TIME` no
 ///   stream makes another one for `LOST_TIME`. It ends and says so. The device that a second
 ///   stream has at that moment, while one viewer replaces another, can still be one more.
 /// - Closing the encoder or the capture can end the driver too. A device counts as lost while that
 ///   goes on, and if something does not close and is left behind, for up to `HANG_TIME` after that.
+///   As long as none is really lost, one more may count so: the driver is slow then, not broken.
 ///   If all has closed, it counts only if it is lost within `LATE_TIME`. When the next stream has
 ///   lost its device to the same crash, that is one loss, and the encoder before gets no blame.
 ///
@@ -341,7 +343,10 @@ struct Failure {
 impl Known {
     /// Call when a stream starts.
     pub fn check(&mut self, hardware: &Hardware, now: Instant) {
-        if self.parts != hardware.all {
+        if self.parts.is_empty() {
+            // What is known already is from the test for H.265, before the first stream.
+            self.parts.clone_from(&hardware.all);
+        } else if self.parts != hardware.all {
             *self = Self {
                 parts: hardware.all.clone(),
                 // Windows goes on counting them.
@@ -479,8 +484,9 @@ impl Known {
 
     /// When no graphics device may be made now: how many were lost, and for how long to make none.
     pub fn too_many_lost(&self, now: Instant) -> Option<(usize, Duration)> {
-        let times = self.lost.iter().map(|loss| loss.at);
-        let last = times.max().filter(|_| self.lost.len() >= MOST_LOST)?;
+        let slow = self.lost.iter().all(|l| l.how == How::Closing);
+        let too_many = self.lost.len() >= MOST_LOST + usize::from(slow);
+        let last = self.lost.iter().map(|l| l.at).max().filter(|_| too_many)?;
         let left = LOST_TIME.saturating_sub(now.saturating_duration_since(last));
         (!left.is_zero()).then_some((self.lost.len(), left))
     }
@@ -488,8 +494,14 @@ impl Known {
     /// Why no graphics device may be made now, for the viewer.
     pub fn pause(&self, now: Instant) -> Option<String> {
         let (times, left) = self.too_many_lost(now)?;
+        let closing = |l: &Loss| l.how == How::Closing;
+        let what = match (self.lost.iter().any(closing), self.lost.iter().all(closing)) {
+            (_, true) => "The graphics driver did not respond",
+            (true, false) => "The graphics driver stopped working or did not respond",
+            (false, _) => DEVICE_LOST,
+        };
         Some(format!(
-            "{DEVICE_LOST} {times} times within a minute. If that goes on, Windows stops the whole \
+            "{what} {times} times within a minute. If that goes on, Windows stops the whole \
              PC, so there is no video for now. Try again in {} s.",
             left.as_secs_f64().ceil()
         ))
@@ -1779,6 +1791,41 @@ mod tests {
         known.closing(t0 + minute);
         known.closed(t0 + minute, Some(t0 + minute));
         assert_eq!(left(&known, t0 + minute), Some((3, minute)));
+    }
+
+    #[test]
+    fn a_driver_that_is_only_slow_may_be_so_three_times() {
+        let t0 = Instant::now();
+        let mut slow = known("one display", t0);
+        for _ in 0..3 {
+            slow.closing(t0);
+        }
+        assert_eq!(slow.pause(t0), None);
+        slow.closing(t0);
+        let text = slow.pause(t0).unwrap();
+        let begin = "The graphics driver did not respond 4 times within a minute.";
+        assert!(text.starts_with(begin), "{text}");
+
+        // With a real loss among them it is not known how many more there will be.
+        let mut lost = known("one display", t0);
+        lost.closing(t0);
+        lost.closing(t0);
+        lost.device_lost(t0);
+        let text = lost.pause(t0).unwrap();
+        let begin = "The graphics driver stopped working or did not respond 3 times within a";
+        assert!(text.starts_with(begin), "{text}");
+    }
+
+    /// The test for H.265 runs before there is any stream.
+    #[test]
+    fn what_was_found_out_before_the_first_stream_is_not_forgotten() {
+        let t0 = Instant::now();
+        let mut known = Known::default();
+        assert!(!known.blame("a", HARD_H265, Blame::Maybe(t0), t0));
+        known.failed("a", HARD_H264, "silent", t0);
+        starts(&mut known, "one display", t0 + ms(1000));
+        assert_eq!(encoders(&known, &ALL).0, [HARD_H265, SOFT_H264, HARD_H264]);
+        assert!(known.blame("a", HARD_H265, Blame::Maybe(t0), t0 + ms(2000)));
     }
 
     #[test]

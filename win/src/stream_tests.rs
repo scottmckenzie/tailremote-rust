@@ -1928,16 +1928,17 @@ fn a_device_counts_while_its_encoder_closes() {
     let t = Test::new();
     t.pc().killer = Some(Killer::ClosingSlowly);
     // The viewers come back before it is closed.
-    for _ in 0..3 {
+    for _ in 0..4 {
         assert_eq!(connect(&t).1, None);
     }
     assert!(t.pc().losses.is_empty());
     let (opened, told) = connect(&t);
     assert_eq!(opened, []);
+    assert!(told.as_ref().is_some_and(|t| t.contains("did not respond")));
     assert_waits(told);
     t.pc().over = true;
     settle(&t);
-    assert_eq!(t.pc().losses.len(), 3);
+    assert_eq!(t.pc().losses.len(), 4);
     assert_waits(connect(&t).1);
 }
 
@@ -1966,7 +1967,9 @@ fn an_encoder_that_ended_the_driver_is_known_before_it_is_closed() {
 fn what_was_left_behind_and_does_not_end_the_driver_keeps_no_viewer_away_for_long() {
     let t = Test::new();
     for left in [false, true] {
-        for _ in 0..3 {
+        for _ in 0..4 {
+            let now = t.pc().now();
+            assert_eq!(lock(&t.known).pause(now), None);
             let stream = t.start();
             t.viewer.wait_for_frames(3);
             t.pc().left_behind += usize::from(left);

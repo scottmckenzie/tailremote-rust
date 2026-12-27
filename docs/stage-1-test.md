@@ -328,7 +328,7 @@ Then close the tab, wait for the `ended` line and stop the program with Ctrl+C.
 | `Port 7445 is already in use` | The program is already running | Close the other PowerShell window or press Ctrl+C there |
 | "Couldn't connect" or "Connection lost" | A general text | Read `last problem:` in the program's window; send the report |
 | `encoder H264 Encoder MFT` | Software encoder; figures do not count | Note it, reconnect after five minutes; if it stays, skip step 5 and send the report |
-| Black screen for a moment, "Display driver stopped responding and has recovered", or `The graphics driver stopped working` | A graphics driver crash | Press Ctrl+C, **wait one minute**, start again. If it happens again, stop and send the reports |
+| Black screen for a moment, "Display driver stopped responding and has recovered", or a message that begins with `The graphics driver` | A graphics driver crash, or a driver that hangs | Press Ctrl+C, **wait one minute**, start again. If it happens again, stop and send the reports |
 | The PC or the program freezes | A serious fault | Restart the PC, send the reports, do not go on |
 | The mouse from the viewer does nothing in one window | That window probably runs as administrator | Close it or use another one |
 | Keys typed on the viewer do nothing, no sound | Not in this version | Use the PC's keyboard |
