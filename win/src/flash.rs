@@ -513,19 +513,29 @@ mod tests {
 
     /// Losing the first paint happens now and then, so one start proves nothing. All starts are
     /// tried, and the counts are written past the test harness, which keeps what tests print.
+    /// On every `AGAIN`th start the colour is read once more a little later, because a picture
+    /// can also be lost after it was right.
     #[test]
     fn every_start_is_black() {
+        const AGAIN: u32 = 8;
+        const LATER: Duration = Duration::from_millis(300);
         let began = Instant::now();
-        let (mut starts, mut late, mut never) = (0, 0, 0);
+        let (mut starts, mut late, mut lost, mut never) = (0, 0, 0, 0);
         let mut first = None;
         while began.elapsed() < Duration::from_secs(10) {
             let flash = Flash::start();
             wait_for("the first paint", || PAINTS.load(Ordering::SeqCst) > 0);
             let (x, y) = flash.centre();
-            let read = flash.pixel(x, y);
+            let mut read = flash.pixel(x, y);
             starts += 1;
             if read != BLACK {
                 late += 1;
+            } else if starts % AGAIN == 0 {
+                thread::sleep(LATER);
+                read = flash.pixel(x, y);
+                lost += u32::from(read != BLACK);
+            }
+            if read != BLACK {
                 first.get_or_insert_with(|| flash.state(x, y, read));
                 // Longer than the repaints last.
                 let end = Instant::now() + Duration::from_secs(3);
@@ -539,7 +549,8 @@ mod tests {
             flash.escape().expect("run_flash");
         }
         let counts = format!(
-            "flash starts: {starts}, not black after the first paint: {late}, never black: {never}"
+            "flash starts: {starts}, not black after the first paint: {late}, lost later: {lost}, \
+             never black: {never}"
         );
         let _ = writeln!(std::io::stderr(), "{counts}");
         if let Some(state) = &first {

@@ -65,6 +65,11 @@ function makePage({ host = PLAIN, luma = BLACK, seed = 1, videoWidth = 1280, hid
       if (!answer) return true;
       truth = truth === BLACK ? WHITE : BLACK;
       const target = truth;
+      // A frame like the one before, which the browser reports after skipping some.
+      if (answer.skipBefore) {
+        const unchanged = target === BLACK ? WHITE : BLACK;
+        add(() => show(unchanged, now, 1), answer.delay - answer.skipBefore, false);
+      }
       for (const before of answer.grey ?? []) {
         add(() => show(100 + before), answer.delay - before, false);
       }
@@ -265,6 +270,14 @@ test('clicks with an in-between picture or skipped frames before the answer are 
   assert.equal(result.count, 100);
   assert.equal(result.unclear, 10);
   assert.equal(result.jumped, 25);
+  assert.deepEqual(result.values, Array(100).fill(40));
+});
+
+test('a skip before an unchanged picture is not counted', async () => {
+  const page = makePage({ host: () => ({ delay: 40, skipBefore: 10 }) });
+  const result = await page.run();
+  assert.equal(result.count, 100);
+  assert.equal(result.jumped, 0);
   assert.deepEqual(result.values, Array(100).fill(40));
 });
 

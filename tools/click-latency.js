@@ -8,8 +8,8 @@
 // 3. Copy the JSON line it prints. It has count, missed (clicks without a clear answer), p50 and
 //    p95 in milliseconds, and every value. Two more counts say how sure the times are: `unclear`
 //    is the number of answered clicks in which a picture between black and white came before the
-//    clear one, and `jumped` those in which the browser skipped presented frames before the
-//    answer. In both the time can be one frame late. Many of them make a run less reliable.
+//    clear one, and `jumped` those in which the browser skipped presented frames directly
+//    before the answer. In both the time can be one frame late. Many of them make a run less reliable.
 //
 // It clicks 100 times in the middle of #stage, as a mouse does: mousedown, and 30 ms later
 // mouseup. The delay is the time the changed picture was presented, as the browser reports it
