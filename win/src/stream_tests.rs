@@ -126,6 +126,8 @@ struct Pc {
     /// What was left behind so far, and how much of that will still end the driver.
     left_behind: usize,
     pending: usize,
+    /// When that ends the driver, for each that has not done so yet.
+    due: Vec<Instant>,
 
     // What the stream did.
     closed: u32,
@@ -163,8 +165,19 @@ impl Pc {
         self.losses.extend(std::iter::repeat_n(at, losses));
     }
 
+    /// What was left behind ends the driver when its time has come. On a slow machine its thread can
+    /// come much later. Without this the stream would have made more devices by then than it does
+    /// when it can know of the first crash.
+    fn crash_if_due(&mut self) {
+        let now = Instant::now();
+        for _ in self.due.extract_if(.., |at| *at <= now).collect::<Vec<_>>() {
+            self.crash();
+        }
+    }
+
     /// What was to happen until now happens.
     fn pass(&mut self) {
+        self.crash_if_due();
         let now = self.now();
         for (at, card) in self
             .dying
@@ -204,12 +217,13 @@ fn leave_behind(pc: &Arc<Mutex<Pc>>, device: &FakeDevice) {
         let mut pc = lock(pc);
         pc.left_behind += 1;
         pc.pending += 1;
+        pc.due.push(Instant::now() + LATE);
     }
     let (pc, device) = (pc.clone(), device.clone());
     std::thread::spawn(move || {
         std::thread::sleep(LATE);
         let mut pc = lock(&pc);
-        pc.crash();
+        pc.crash_if_due();
         pc.pending -= 1;
         // Until now it has the device.
         drop(device);
@@ -318,6 +332,7 @@ impl Machine for FakeMachine {
         if pc.unplugged {
             return error("DISPLAY1 is gone", false, None);
         }
+        pc.crash_if_due();
         let card = Arc::new(Card::default());
         pc.devices.push(Arc::downgrade(&card));
         let device = FakeDevice {
@@ -719,6 +734,7 @@ impl Test {
                 losses: Vec::new(),
                 left_behind: 0,
                 pending: 0,
+                due: Vec::new(),
                 closed: 0,
                 opened: Vec::new(),
                 encoders: Vec::new(),
@@ -938,11 +954,6 @@ fn a_fixed_capture_method_stays_and_its_failure_is_told() {
 
 #[test]
 fn a_picture_goes_to_the_encoder_when_it_comes() {
-    let name = "a_picture_goes_to_the_encoder_when_it_comes";
-    in_two_tries(name, pictures_do_not_wait);
-}
-
-fn pictures_do_not_wait() {
     // What GitHub's machines have: 64 Hz, and pictures that are old when they come.
     let mut t = Test::new();
     t.fps = 60;
@@ -1827,7 +1838,7 @@ fn a_lost_device_that_no_encoder_had_to_do_with_leaves_the_hardware_in() {
         let (_, told) = connect(&t);
         assert_waits(told);
         settle(&t);
-        assert_eq!(t.pc().losses.len(), 3);
+        assert_eq!(t.pc().losses.len(), 3, "{killer:?}");
         t.pc().killer = None;
         t.pc().later = Duration::from_secs(61);
         assert_eq!(connect(&t), (vec![(H264, false)], None), "{killer:?}");

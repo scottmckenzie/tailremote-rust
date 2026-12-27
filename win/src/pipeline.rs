@@ -779,7 +779,8 @@ mod tests {
 
     #[test]
     fn a_display_that_is_not_there_is_a_failure_with_a_reason() {
-        // Wine needs 0.4 s for the list of displays, and the stream waits 3 s for it.
+        // The stream needs the list of displays and waits 3 s for it. In Wine that takes 0.2 s of
+        // processor time, which a slow machine may not have for it beside the other tests.
         let name = "a_display_that_is_not_there_is_a_failure_with_a_reason";
         in_two_tries(name, look_for_a_display_that_is_not_there);
     }
@@ -787,6 +788,9 @@ mod tests {
     fn look_for_a_display_that_is_not_there() {
         let _turn = one_at_a_time();
         let platform = WindowsPlatform::new(CaptureChoice::Auto, Some(VideoCodec::H264));
+        // A first try that came too late has left a thread behind that still asks for the list. It
+        // began earlier, so it is done when this is, and does not slow the second try down.
+        platform.displays();
         let viewer = Arc::new(Viewer::default());
         // Another thread than that of the tests, which may be a raised one already.
         let settings = settings("DISPLAY99");
