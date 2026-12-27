@@ -764,6 +764,8 @@ pub struct InFlight {
     alone: Vec<Duration>,
     /// One bit for each of the last pictures behind another one: it took much longer than that.
     slow: u16,
+    /// When the last picture came out.
+    last_out: Instant,
     watchdog: Watchdog,
     silent: bool,
     /// When the encoder last had a free place or gave something.
@@ -778,7 +780,7 @@ struct Inside {
 }
 
 impl InFlight {
-    /// Longer than any encoder in working order takes for a picture.
+    /// It gives nothing for longer than any encoder in working order takes for a picture.
     const HELD_BACK: Duration = Duration::from_millis(100);
     /// So many pictures tell something. A keyframe and what it holds up are fewer.
     const ENOUGH: usize = 8;
@@ -796,6 +798,7 @@ impl InFlight {
             last_alone: None,
             alone: Vec::new(),
             slow: 0,
+            last_out: now,
             watchdog: Watchdog::new(),
             silent: false,
             alive: now,
@@ -807,7 +810,8 @@ impl InFlight {
             return false;
         }
         let held_back = self.inside.back().is_some_and(|newest| {
-            now.saturating_duration_since(newest.submitted) >= Self::HELD_BACK
+            let since = newest.submitted.max(self.last_out);
+            now.saturating_duration_since(since) >= Self::HELD_BACK
         });
         if held_back {
             self.limit = self.inside.len() + 1;
@@ -829,9 +833,6 @@ impl InFlight {
     fn give_places(&mut self, places: usize, now: Instant) {
         (self.places, self.limit, self.since) = (places, places, now);
         self.slow = 0;
-        if places == 1 {
-            self.alone.clear();
-        }
     }
 
     pub fn submitted(&mut self, captured_at: Instant, now: Instant) {
@@ -856,6 +857,7 @@ impl InFlight {
         let long_ago = now.saturating_duration_since(self.since) >= Self::MEASURE_AGAIN;
         if self.places == 2 && !alone && long_ago {
             self.rest = Duration::ZERO;
+            self.alone.clear();
             self.give_places(1, now);
         }
         self.silent = self.watchdog.submitted(now);
@@ -863,7 +865,7 @@ impl InFlight {
 
     /// The encoder gave the picture that was captured then. Returns how long that took.
     pub fn came_out(&mut self, captured_at: Instant, now: Instant) -> Option<Duration> {
-        self.alive = now;
+        (self.alive, self.last_out) = (now, now);
         self.silent = false;
         // A new one, so that it is noticed too when the encoder stops later.
         self.watchdog = Watchdog::new();
@@ -2244,7 +2246,7 @@ mod tests {
 
     #[test]
     fn an_encoder_that_works_on_one_after_the_other_keeps_one() {
-        for work in [8500, 9000, 10_000, 14_000, 50_000] {
+        for work in [8500, 9000, 10_000, 14_000, 50_000, 60_000] {
             let mut s = Stream::new(Kind::OneByOne);
             s.show(72_000, FAST, |_| us(work));
             // Ten minutes. A second one inside only adds to the age.
@@ -2319,6 +2321,11 @@ mod tests {
         let before = s.changes;
         s.show(200, FAST, |i| if i % 100 == 50 { ms(40) } else { ms(9) });
         assert_eq!(s.changes, before);
+
+        // Something stops for a quarter of a second. The encoder gets more meanwhile, in case it
+        // holds pictures back, but no longer than that.
+        s.show(300, FAST, |i| if i == 50 { ms(250) } else { ms(14) });
+        assert!(s.inside.limit() <= 2, "{}", s.inside.limit());
 
         // The card gets slower for good, as in a game that has just begun.
         let mut s = Stream::new(Kind::AtTheSameTime);
