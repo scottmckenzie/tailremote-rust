@@ -349,7 +349,8 @@ server.listen(0, () => setTimeout(() => console.error('DevTools listening on ws:
 
 test('a Chrome that is slow to start is waited for, one that stays silent is not for ever', { skip: notLinux }, async () => {
   assert.equal(START_MS, 60000);
-  for (const [late, startMs, message] of [[500, 20000, null], [20000, 500, /DevTools address after 0\.5 s/]]) {
+  // The limit of the silent one also has to cover Node starting on a slow machine.
+  for (const [late, startMs, message] of [[500, 20000, null], [20000, 5000, /DevTools address after 5 s/]]) {
     const stand = lateChrome(late);
     const browser = newChrome(stand.path, { startMs });
     try {
