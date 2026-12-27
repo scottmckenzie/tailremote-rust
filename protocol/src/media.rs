@@ -50,6 +50,8 @@ pub struct StreamSettings {
 #[derive(Clone, Default)]
 pub struct VideoStats {
     pub backend: String,
+    /// How many pictures the encoder may work on at the same time. 0: not known.
+    pub at_once: usize,
     pub hardware: bool,
     pub capture: String,
     pub codec: Option<VideoCodec>,

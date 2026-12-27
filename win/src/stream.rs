@@ -1034,6 +1034,7 @@ impl<C> Drop for Encoding<C> {
     fn drop(&mut self) {
         let stats = &mut self.control.lock().stats;
         stats.backend.clear();
+        stats.at_once = 0;
         stats.hardware = false;
         stats.codec = None;
     }
@@ -1041,7 +1042,7 @@ impl<C> Drop for Encoding<C> {
 
 /// Passes a frame to the viewer. Runs on the encoder's thread.
 fn deliver(frame: EncodedFrame, work: &Mutex<Work>, control: &Control, sink: &dyn FrameSink) {
-    let took = {
+    let (took, at_once) = {
         let mut work = lock(work);
         let took = work.inside.came_out(frame.captured_at, frame.encoded_at);
         if work.problem.is_some() || control.stopped() {
@@ -1053,11 +1054,12 @@ fn deliver(frame: EncodedFrame, work: &Mutex<Work>, control: &Control, sink: &dy
             return;
         }
         work.works = true;
-        took
+        (took, work.inside.limit())
     };
     {
         let stats = &mut control.lock().stats;
         stats.frames_encoded += 1;
+        stats.at_once = at_once;
         stats.encode_seconds += took.unwrap_or_default().as_secs_f64();
     }
     sink.frame(frame);

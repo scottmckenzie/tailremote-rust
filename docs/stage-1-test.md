@@ -165,7 +165,7 @@ The report is also in selftest-report.txt beside the program.
    this one:
 
    ```text
-   12.0s session 1a2b...: 5.0 s so far, 400 frames, 80.0 fps, dropped 0, encode 2.0/3.0/4.0 ms, send 0.2/0.3/0.5 ms, total 2.2/3.3/4.5 ms (p50/p95/p99), estimate 90.0 Mbps, codec H265, encoder <name>, capture wgc | last interval: 400 frames, 80.0 fps
+   12.0s session 1a2b...: 5.0 s so far, 400 frames, 80.0 fps, dropped 0, encode 2.0/3.0/4.0 ms, send 0.2/0.3/0.5 ms, total 2.2/3.3/4.5 ms (p50/p95/p99), estimate 90.0 Mbps, codec H265, encoder <name>, 1 picture at a time, capture wgc | last interval: 400 frames, 80.0 fps
    ```
 
    (The numbers here are made up.) Check `encoder`:
@@ -174,6 +174,9 @@ The report is also in selftest-report.txt beside the program.
      close the browser tab, wait five minutes with the program still running, and open the page
      again. If it still says so, **skip the measurements** (step 5), clean up and send the report.
    - Any other name is your graphics card. Good.
+
+   After the name stands how many pictures the encoder may work on at the same time, 1 or 2. Both are
+   fine: the program tries out what is faster.
 
    A low `fps` while nothing moves on the screen is normal.
 

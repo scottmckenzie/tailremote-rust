@@ -20,6 +20,8 @@ const NO_KEY: [u8; 5] = [0, 0, 1, 0x41, 1];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Encoder {
     Works,
+    /// The same, but it works on several pictures at the same time.
+    Overlaps,
     WontOpen,
     /// Takes pictures and gives nothing.
     Silent,
@@ -206,7 +208,8 @@ struct FakeCoder {
     kind: Encoder,
     inside: Arc<AtomicU32>,
     broken: Arc<AtomicBool>,
-    pictures: mpsc::Sender<(Instant, bool)>,
+    /// When each was captured and submitted, and whether it is to be a keyframe.
+    pictures: mpsc::Sender<(Instant, Instant, bool)>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -387,15 +390,19 @@ impl Screen for FakeScreen {
         if kind == Encoder::KillsDeviceWontOpen {
             return Err("the device was removed".into());
         }
-        let (pictures, waiting) = mpsc::channel::<(Instant, bool)>();
+        let (pictures, waiting) = mpsc::channel::<(Instant, Instant, bool)>();
         let inside = Arc::new(AtomicU32::new(0));
         let broken = Arc::new(AtomicBool::new(false));
         let (taken, breaks, pc) = (inside.clone(), broken.clone(), self.pc.clone());
         std::thread::spawn(move || {
             let mut held = None;
             let mut given = 0;
-            for picture in waiting {
-                std::thread::sleep(encode_time);
+            for (captured_at, submitted, key) in waiting {
+                std::thread::sleep(match kind {
+                    Encoder::Overlaps => encode_time.saturating_sub(submitted.elapsed()),
+                    _ => encode_time,
+                });
+                let picture = (captured_at, key);
                 let (captured_at, key) = match kind {
                     Encoder::Silent => continue,
                     Encoder::HoldsOneBack => match held.replace(picture) {
@@ -463,7 +470,7 @@ impl Screen for FakeScreen {
         }
         coder
             .pictures
-            .send((captured_at, key))
+            .send((captured_at, Instant::now(), key))
             .map_err(|_| "the encoder is gone".into())
     }
 }
@@ -717,7 +724,7 @@ fn a_stream_starts_with_a_keyframe_and_stops_when_dropped() {
     assert_eq!((s.hardware, s.codec), (true, Some(H264)));
     assert_eq!((s.width, s.height), (1280, 720));
     assert_eq!((s.fps, s.target_bitrate), (100, 5_000_000));
-    assert_eq!(s.error, "");
+    assert!(s.at_once >= 1 && s.error.is_empty(), "{}", s.error);
     assert!(s.frames_encoded >= 20 && s.encode_seconds >= 0.0);
     // None on a machine that has the time.
     assert!(s.frames_dropped < s.frames_encoded);
@@ -1394,11 +1401,39 @@ fn an_encoder_that_holds_a_picture_back_keeps_its_pace() {
 }
 
 #[test]
+fn an_encoder_that_works_on_two_pictures_at_once_keeps_up_with_a_fast_display() {
+    let mut t = Test::new();
+    t.fps = 120;
+    {
+        let mut pc = t.pc();
+        pc.refresh_rate = 120;
+        pc.moving = Some(Duration::from_secs(1) / 120);
+        pc.encoder = [Encoder::Overlaps; 3];
+        // One after the other these are 111 a second, however fast this machine is.
+        pc.encode_time = Duration::from_millis(9);
+    }
+    let stream = t.start();
+    // A machine that does other things too may need several tries for one good second.
+    let mut tries = Vec::new();
+    let mut told = false;
+    while tries.last().is_none_or(|fps| *fps < 115.0) {
+        assert!(tries.len() < 30, "{tries:?}");
+        let (from, before) = (Instant::now(), t.viewer.frames());
+        std::thread::sleep(Duration::from_secs(1));
+        tries.push((t.viewer.frames() - before) as f64 / from.elapsed().as_secs_f64());
+        told |= stream.stats().at_once == 2;
+    }
+    assert!(told, "the statistics do not say that it had two");
+}
+
+#[test]
 fn nothing_queues_behind_a_slow_encoder_or_viewer() {
     let t = Test::new();
     t.pc().encode_time = Duration::from_millis(50);
     let stream = t.start();
-    t.viewer.wait_for_frames(10);
+    // It gets a second one for a moment, to see whether it works on both.
+    t.viewer.wait_for_frames(60);
+    assert_eq!(stream.stats().at_once, 1);
     {
         let inside = &t.pc().inside;
         let alone = inside.iter().filter(|n| **n == 1).count();

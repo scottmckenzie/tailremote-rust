@@ -728,29 +728,74 @@ impl Pace {
     }
 }
 
-/// What the encoder has in hand. One per encoder instance.
+/// What the encoder has in hand, and how many pictures it may have. One per encoder instance.
 ///
-/// Normally that is one picture: a second one would wait inside the encoder while newer ones
-/// arrive. But an encoder may also hold a picture back until it gets the next, so after a pause
-/// it gets one more.
+/// It begins with one: a second one could just wait inside the encoder while newer ones arrive.
+/// But many encoders work on several at once, and need them to keep up with a fast display. So:
+///
+/// - It gets a second one when it has been busy with the first nearly all the time, for `ENOUGH`
+///   pictures in a row, and asks for more. That is measured against the time from one picture to
+///   the next as they really come, not against the wanted frame rate. So a pause, a still screen
+///   or a slow film never leads to two.
+/// - When most of the pictures that went in behind another one take much longer than one alone did,
+///   they only wait. Then it is back to one for a while, each time for longer, unless two were good
+///   for `PROVEN`: then something else had the graphics card for a moment.
+/// - With two, how long one takes alone is measured anew every `MEASURE_AGAIN`. A graphics card
+///   that has slept is slow at first, and then two seem to take no longer.
+///
+/// The times are from the moment when the picture's turn came until it is encoded. That includes
+/// the conversion of its colours, for which the graphics card may let it wait as well.
+///
+/// An encoder may also hold a picture back until it gets the next, so after a pause it gets one
+/// more, whatever else is known.
 pub struct InFlight {
-    /// Capture time and submission time, oldest first.
-    inside: VecDeque<(Instant, Instant)>,
+    /// The oldest first.
+    inside: VecDeque<Inside>,
+    /// How many it may have. More than `places` while it seems to hold some back.
     limit: usize,
+    /// One or two, and since when.
+    places: usize,
+    since: Instant,
+    /// For how long there is only one place, from `since` on.
+    rest: Duration,
+    /// The last picture that was alone in the encoder: when it went in and how long it took.
+    last_alone: Option<(Instant, Duration)>,
+    /// How long the last pictures took that kept the encoder busy alone.
+    alone: Vec<Duration>,
+    /// One bit for each of the last pictures behind another one: it took much longer than that.
+    slow: u16,
     watchdog: Watchdog,
     silent: bool,
     /// When the encoder last had a free place or gave something.
     alive: Instant,
 }
 
+struct Inside {
+    captured_at: Instant,
+    submitted: Instant,
+    /// There was no other one inside when it went in.
+    alone: bool,
+}
+
 impl InFlight {
     /// Longer than any encoder in working order takes for a picture.
     const HELD_BACK: Duration = Duration::from_millis(100);
+    /// So many pictures tell something. A keyframe and what it holds up are fewer.
+    const ENOUGH: usize = 8;
+    /// Two were good when it went well for so long. The first rest with one is as long.
+    const PROVEN: Duration = Duration::from_secs(10);
+    const MEASURE_AGAIN: Duration = Duration::from_secs(30);
 
     pub fn new(now: Instant) -> Self {
         Self {
             inside: VecDeque::new(),
             limit: 1,
+            places: 1,
+            since: now,
+            rest: Duration::ZERO,
+            last_alone: None,
+            alone: Vec::new(),
+            slow: 0,
             watchdog: Watchdog::new(),
             silent: false,
             alive: now,
@@ -761,17 +806,58 @@ impl InFlight {
         if !should_encode(credits, backlog) {
             return false;
         }
-        let held_back = self.inside.back().is_some_and(|(_, submitted)| {
-            now.saturating_duration_since(*submitted) >= Self::HELD_BACK
+        let held_back = self.inside.back().is_some_and(|newest| {
+            now.saturating_duration_since(newest.submitted) >= Self::HELD_BACK
         });
         if held_back {
             self.limit = self.inside.len() + 1;
+        } else if self.places == 1
+            && self.inside.len() == 1
+            && self.alone.len() >= Self::ENOUGH
+            && now.saturating_duration_since(self.since) >= self.rest
+        {
+            self.give_places(2, now);
         }
         self.inside.len() < self.limit
     }
 
+    /// How many pictures it may have.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn give_places(&mut self, places: usize, now: Instant) {
+        (self.places, self.limit, self.since) = (places, places, now);
+        self.slow = 0;
+        if places == 1 {
+            self.alone.clear();
+        }
+    }
+
     pub fn submitted(&mut self, captured_at: Instant, now: Instant) {
-        self.inside.push_back((captured_at, now));
+        let alone = self.inside.is_empty();
+        if self.places == 1
+            && let Some((at, took)) = self.last_alone.take()
+        {
+            // Three quarters, because the loop may notice a free place a little late.
+            if took * 4 >= now.saturating_duration_since(at) * 3 {
+                self.alone.push(took);
+                let old = self.alone.len().saturating_sub(Self::ENOUGH);
+                self.alone.drain(..old);
+            } else {
+                self.alone.clear();
+            }
+        }
+        self.inside.push_back(Inside {
+            captured_at,
+            submitted: now,
+            alone,
+        });
+        let long_ago = now.saturating_duration_since(self.since) >= Self::MEASURE_AGAIN;
+        if self.places == 2 && !alone && long_ago {
+            self.rest = Duration::ZERO;
+            self.give_places(1, now);
+        }
         self.silent = self.watchdog.submitted(now);
     }
 
@@ -782,13 +868,39 @@ impl InFlight {
         // A new one, so that it is noticed too when the encoder stops later.
         self.watchdog = Watchdog::new();
         // Pictures come out in order. What went in before this one was left out.
-        let place = self.inside.iter().position(|(at, _)| *at == captured_at);
+        let place = self
+            .inside
+            .iter()
+            .position(|picture| picture.captured_at == captured_at);
         let count = (place.unwrap_or(0) + 1).min(self.inside.len());
-        let (_, submitted) = self.inside.drain(..count).next_back()?;
-        if self.inside.is_empty() {
-            self.limit = 1;
+        let picture = self.inside.drain(..count).next_back()?;
+        let took = now.saturating_duration_since(picture.submitted);
+        if picture.alone {
+            self.last_alone = Some((picture.submitted, took));
+        } else {
+            self.compare(took, now);
         }
-        Some(now.saturating_duration_since(submitted))
+        if self.inside.len() < self.places {
+            self.limit = self.places;
+        }
+        Some(took)
+    }
+
+    /// Goes back to one place when the pictures behind another one only wait there.
+    fn compare(&mut self, took: Duration, now: Instant) {
+        let Some(alone) = percentile(&self.alone, 50) else {
+            return;
+        };
+        self.slow = self.slow << 1 | u16::from(took * 5 > alone * 7);
+        if (self.slow.count_ones() as usize) < Self::ENOUGH {
+            return;
+        }
+        let good = now.saturating_duration_since(self.since) >= Self::PROVEN;
+        self.rest = match good {
+            true => Duration::from_secs(1),
+            false => (self.rest * 2).clamp(Self::PROVEN, REMEMBERED),
+        };
+        self.give_places(1, now);
     }
 
     /// True when the encoder takes nothing or gives nothing.
@@ -1998,6 +2110,231 @@ mod tests {
             assert!(f.came_out(before, now + ms(5)).is_some());
             assert!(f.room(3, 0, now + ms(5)), "and keeps its pace");
         }
+    }
+
+    /// How a made-up encoder works on several pictures.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Kind {
+        /// The next one has to wait inside.
+        OneByOne,
+        AtTheSameTime,
+        /// It asks for the next one only when the last is out.
+        AsksForOne,
+    }
+
+    /// A stream on a clock of its own: a display with pictures, a loop that looks every
+    /// millisecond, and one of these encoders.
+    struct Stream {
+        inside: InFlight,
+        kind: Kind,
+        now: Instant,
+        waiting: Option<Instant>,
+        /// When each picture in the encoder was captured and when it comes out.
+        encoding: VecDeque<(Instant, Instant)>,
+        free: Instant,
+        /// For each picture that came out: when, its age, and how many were allowed.
+        out: Vec<(Instant, Duration, usize)>,
+        /// How often the number of allowed pictures has changed.
+        changes: usize,
+    }
+
+    /// What came of one stretch of the stream.
+    #[derive(Debug)]
+    struct Stretch {
+        fps: f64,
+        /// p95 of the time from the capture until the picture was encoded.
+        age: Duration,
+        /// The share of pictures that came out while two were allowed.
+        two: f64,
+    }
+
+    impl Stream {
+        fn new(kind: Kind) -> Self {
+            let now = Instant::now();
+            Self {
+                inside: InFlight::new(now),
+                kind,
+                now,
+                waiting: None,
+                encoding: VecDeque::new(),
+                free: now,
+                out: Vec::new(),
+                changes: 0,
+            }
+        }
+
+        /// So many pictures, one after each `gap`. `work` says how long the encoder needs for each.
+        fn show(&mut self, pictures: u32, gap: Duration, work: impl Fn(u32) -> Duration) {
+            let begin = self.now;
+            let end = begin + pictures * gap;
+            let mut shown = 0;
+            let mut submitted = 0;
+            while self.now < end {
+                self.now += ms(1);
+                while self.encoding.front().is_some_and(|(_, at)| *at <= self.now) {
+                    let (captured, at) = self.encoding.pop_front().unwrap();
+                    let before = self.inside.limit();
+                    self.inside.came_out(captured, at).expect("it was inside");
+                    self.changes += usize::from(self.inside.limit() != before);
+                    self.out.push((at, at - captured, self.inside.limit()));
+                }
+                while shown < pictures && begin + shown * gap <= self.now {
+                    self.waiting = Some(begin + shown * gap);
+                    shown += 1;
+                }
+                let credits = match self.kind {
+                    Kind::AsksForOne => u32::from(self.encoding.is_empty()),
+                    _ => 8,
+                };
+                let before = self.inside.limit();
+                let room = self.inside.room(credits, 0, self.now);
+                self.changes += usize::from(self.inside.limit() != before);
+                if let Some(captured) = self.waiting.filter(|_| room) {
+                    self.waiting = None;
+                    self.inside.submitted(captured, self.now);
+                    let begins = match self.kind {
+                        Kind::AtTheSameTime => self.now,
+                        _ => self.now.max(self.free),
+                    };
+                    let last = self.encoding.back().map_or(self.now, |(_, at)| *at);
+                    self.free = (begins + work(submitted)).max(last);
+                    self.encoding.push_back((captured, self.free));
+                    submitted += 1;
+                }
+            }
+        }
+
+        /// The pictures that came out in the last so many seconds.
+        fn last(&self, seconds: u32) -> Stretch {
+            let from = self.now - Duration::from_secs(seconds.into());
+            let out: Vec<_> = self.out.iter().filter(|(at, ..)| *at > from).collect();
+            let ages: Vec<_> = out.iter().map(|(_, age, _)| *age).collect();
+            let two = out.iter().filter(|(.., limit)| *limit == 2).count();
+            Stretch {
+                fps: out.len() as f64 / f64::from(seconds),
+                age: percentile(&ages, 95).unwrap_or_default(),
+                two: two as f64 / out.len() as f64,
+            }
+        }
+    }
+
+    /// 120 pictures a second.
+    const FAST: Duration = Duration::from_micros(8333);
+
+    fn us(n: u64) -> Duration {
+        Duration::from_micros(n)
+    }
+
+    #[test]
+    fn an_encoder_that_works_on_two_pictures_at_once_gets_two() {
+        let fast = [7500, 8500, 9000, 10_000, 14_000, 16_000].map(|work| (120, work));
+        for (fps, work) in fast
+            .into_iter()
+            .chain([(60, 18_000), (240, 4000), (240, 6500)])
+        {
+            let mut s = Stream::new(Kind::AtTheSameTime);
+            s.show(fps * 10, Duration::from_secs(1) / fps, |_| us(work));
+            let last = s.last(9);
+            assert!(last.fps > f64::from(fps) * 0.98, "{work} us: {last:?}");
+            assert!(last.age < us(work + 1500), "{work} us: {last:?}");
+            assert!(last.two > 0.95, "{work} us: {last:?}");
+            assert!(s.changes < 6, "{work} us: {} changes", s.changes);
+        }
+    }
+
+    #[test]
+    fn an_encoder_that_works_on_one_after_the_other_keeps_one() {
+        for work in [8500, 9000, 10_000, 14_000, 50_000] {
+            let mut s = Stream::new(Kind::OneByOne);
+            s.show(72_000, FAST, |_| us(work));
+            // Ten minutes. A second one inside only adds to the age.
+            assert!(s.changes <= 16, "{work} us: {} changes", s.changes);
+            let all = s.last(600);
+            assert!(all.two < 0.02, "{work} us: {all:?}");
+            // It waited for its turn at most, never for that of another one as well.
+            assert!(all.age < us(work + 8333 + 1500), "{work} us: {all:?}");
+        }
+        // One that asks for no second picture never gets two either.
+        let mut s = Stream::new(Kind::AsksForOne);
+        s.show(1200, FAST, |_| us(9000));
+        assert_eq!(s.changes, 0);
+    }
+
+    #[test]
+    fn an_encoder_with_time_to_spare_keeps_one() {
+        for kind in [Kind::AtTheSameTime, Kind::OneByOne] {
+            // At first too, a keyframe now and then, and a single slow picture.
+            let mut s = Stream::new(kind);
+            s.show(2400, FAST, |i| match i {
+                0 | 700 | 701 => ms(30),
+                1000 => ms(90),
+                _ => ms(5),
+            });
+            assert_eq!(s.changes, 0, "{kind:?}");
+
+            // A film with 24 pictures a second on the same display.
+            s.show(240, us(41_667), |_| ms(20));
+            assert_eq!(s.changes, 0, "{kind:?}");
+
+            // A screen that stands still, on which the card slows down.
+            s.show(100, ms(150), |_| ms(25));
+            s.show(3, FAST, |_| ms(25));
+            s.show(100, ms(150), |_| ms(25));
+            assert_eq!(s.changes, 0, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_frame_rate_needs_no_other_rule() {
+        // Busy at 120 pictures a second, idle at 60, and back.
+        let mut s = Stream::new(Kind::AtTheSameTime);
+        s.show(600, FAST, |_| ms(10));
+        assert!(s.last(4).fps > 118.0, "{:?}", s.last(4));
+        s.show(300, us(16_667), |_| ms(10));
+        s.show(600, FAST, |_| ms(10));
+        assert!(s.last(4).fps > 118.0, "{:?}", s.last(4));
+        assert!(s.changes < 6, "{} changes", s.changes);
+
+        let mut s = Stream::new(Kind::OneByOne);
+        s.show(300, us(16_667), |_| ms(10));
+        assert_eq!(s.changes, 0);
+        s.show(1200, FAST, |_| ms(10));
+        assert!(s.last(9).two < 0.05, "{:?}", s.last(9));
+        s.show(300, us(16_667), |_| ms(10));
+        assert!(s.last(4).age < ms(12), "{:?}", s.last(4));
+    }
+
+    #[test]
+    fn a_slow_moment_does_not_take_the_second_picture_away_for_long() {
+        // Something else needs the card for a fifth of a second, again and again.
+        let mut s = Stream::new(Kind::AtTheSameTime);
+        for _ in 0..10 {
+            s.show(2400, FAST, |i| if i > 2376 { ms(25) } else { ms(9) });
+        }
+        let last = s.last(190);
+        assert!(last.fps > 116.0, "{last:?}");
+        // One slow picture, or a keyframe, is not enough.
+        let mut s = Stream::new(Kind::AtTheSameTime);
+        s.show(1200, FAST, |_| ms(9));
+        let before = s.changes;
+        s.show(200, FAST, |i| if i % 100 == 50 { ms(40) } else { ms(9) });
+        assert_eq!(s.changes, before);
+
+        // The card gets slower for good, as in a game that has just begun.
+        let mut s = Stream::new(Kind::AtTheSameTime);
+        s.show(1200, FAST, |_| ms(9));
+        s.show(3600, FAST, |_| ms(15));
+        assert!(s.last(9).fps > 118.0, "{:?}", s.last(9));
+    }
+
+    #[test]
+    fn a_second_picture_that_only_waits_is_found_out_later_too() {
+        // The first pictures are slow, because the card has slept. So two of them take no longer
+        // than one did at first.
+        let mut s = Stream::new(Kind::OneByOne);
+        s.show(7200, FAST, |i| if i < 12 { ms(16) } else { ms(9) });
+        let last = s.last(20);
+        assert!(last.two < 0.05, "{last:?}");
     }
 
     #[test]

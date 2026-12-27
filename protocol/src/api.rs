@@ -460,6 +460,7 @@ mod tests {
     fn stats() {
         let s = VideoStats {
             backend: "h264_mf_hw".into(),
+            at_once: 1,
             hardware: true,
             capture: "dxgi".into(),
             codec: Some(VideoCodec::H264),

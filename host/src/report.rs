@@ -51,9 +51,16 @@ pub fn summary(stats: &VideoStats, delay: &DelayReport, elapsed: Duration) -> St
             s.to_owned()
         }
     };
+    // Explains the figures: with two at a time an encoder keeps up although each takes longer than
+    // the time between two pictures.
+    let at_once = match stats.at_once {
+        0 => String::new(),
+        1 => ", 1 picture at a time".into(),
+        n => format!(", {n} pictures at a time"),
+    };
     format!(
         "{fps:.1} fps, dropped {}, encode {}, send {}, total {} (p50/p95/p99), \
-         estimate {:.1} Mbps, codec {}, encoder {}, capture {}",
+         estimate {:.1} Mbps, codec {}, encoder {}{at_once}, capture {}",
         stats.frames_dropped,
         triple(&delay.encode),
         triple(&delay.send),
@@ -288,7 +295,7 @@ mod tests {
 
     #[test]
     fn summary_line() {
-        let stats = VideoStats {
+        let mut stats = VideoStats {
             backend: "fake-enc".into(),
             capture: "fake-cap".into(),
             frames_encoded: 600,
@@ -302,13 +309,21 @@ mod tests {
             total: pct(4.0),
             estimate_bps: 12_340_000,
         };
-        let s = summary(&stats, &delay, Duration::from_secs(10));
-        assert_eq!(
-            s,
-            "60.0 fps, dropped 7, encode 1.0/2.0/3.0 ms, send 2.5/5.0/7.5 ms, \
-             total 4.0/8.0/12.0 ms (p50/p95/p99), estimate 12.3 Mbps, \
-             codec H264, encoder fake-enc, capture fake-cap"
-        );
+        for (at_once, words) in [
+            (0, ""),
+            (1, ", 1 picture at a time"),
+            (2, ", 2 pictures at a time"),
+        ] {
+            stats.at_once = at_once;
+            assert_eq!(
+                summary(&stats, &delay, Duration::from_secs(10)),
+                format!(
+                    "60.0 fps, dropped 7, encode 1.0/2.0/3.0 ms, send 2.5/5.0/7.5 ms, \
+                     total 4.0/8.0/12.0 ms (p50/p95/p99), estimate 12.3 Mbps, \
+                     codec H264, encoder fake-enc{words}, capture fake-cap"
+                )
+            );
+        }
     }
 
     #[test]
