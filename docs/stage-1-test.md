@@ -221,17 +221,19 @@ screen, the desktop) spoils them: then repeat the run.
 2. Type the new link into the viewer's address bar, but do not press Enter yet.
 3. Start the game in borderless mode and get into a scene that moves.
 4. Only then press Enter on the viewer (the picture appears), and play for **10 minutes** without a
-   pause. Note what the game's own frame counter shows.
+   pause. Note what the game's own frame counter (or your graphics card's overlay) shows.
 5. Close the viewer's tab **while the game still runs**, before you go to a menu or the desktop.
 6. Wait for the `ended` line and press Ctrl+C.
 
 The run counts if the `ended` line shows `whole session of` about 600 s, an `encoder` other than
 `H264 Encoder MFT`, and no `last problem:`. Two `ended` lines for one run mean that the connection
-dropped and came back: repeat it.
+dropped and came back: repeat it. For a run that is too short or has a `last problem:`: repeat it
+once; if it happens again, send the report.
 
 The pass marks, for orientation: in the running lines, the `fps` after `last interval:` stays near the
 expected fps (step 1) while the game moves, and the middle number of `total` is 10 ms or less. Report
-it either way, with the game's frame counter: the program cannot send more frames than the game makes.
+it either way, with the game's frame counter (or your graphics card's overlay): the program cannot
+send more frames than the game makes.
 
 ### 5.3 Click delay, new program against the original
 
@@ -298,6 +300,8 @@ once first). Then stop the program with Ctrl+C. Expected: the window is gone and
 3. Play for 2 minutes. Close the tab, wait for the `ended` line, press Ctrl+C.
 
 This only checks that it works. The pass marks above are for the home network.
+
+Then disconnect WireGuard and bring the viewer back to your home network before step 5.5.
 
 ### 5.5 Everyday checks
 
