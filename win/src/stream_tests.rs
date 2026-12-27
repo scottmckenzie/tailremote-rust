@@ -6,7 +6,7 @@ use crate::policy::Method::{Dxgi, Wgc};
 use protocol::media::VideoCodec::{H264, H265};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, Weak};
 
 const SETS_AND_KEY: [u8; 18] = [
     0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1, 1, 1,
@@ -32,6 +32,10 @@ enum Encoder {
     Breaks,
     /// Its first picture ends the graphics driver.
     KillsDevice,
+    /// Gives three pictures, and the last of them ends the graphics driver.
+    KillsDeviceLater,
+    /// Opens, and that ends the graphics driver.
+    KillsDeviceOpening,
     /// Opening it does not return.
     HangsOpening,
 }
@@ -41,6 +45,18 @@ type Encoders = [Encoder; 3];
 
 fn software_works_and_hardware(does: Encoder) -> Encoders {
     [does, does, Encoder::Works]
+}
+
+/// What else can end the graphics driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Killer {
+    /// Opening the capture, which fails then.
+    Opening,
+    /// The same, but nobody says so.
+    Opened,
+    Converting,
+    /// Closing an encoder.
+    Closing,
 }
 
 /// How the PC behaves. Tests change it while the stream runs.
@@ -71,13 +87,17 @@ struct Pc {
     encode_time: Duration,
     /// The display is not there. A capture that is open just gives no more pictures.
     unplugged: bool,
-    /// The graphics device is gone, until the screen is opened again.
-    lost: bool,
+    killer: Option<Killer>,
     /// `next` does not return while this is set.
     hangs: bool,
     /// The test is over, and the encoders that hang return.
     over: bool,
     panics: bool,
+
+    /// The graphics devices there are. True: it is lost.
+    devices: Vec<Weak<AtomicBool>>,
+    /// When one was lost, by the clock for `Known`.
+    losses: Vec<Instant>,
 
     // What the stream did.
     closed: u32,
@@ -92,6 +112,31 @@ struct Pc {
     cursor: bool,
 }
 
+impl Pc {
+    fn now(&self) -> Instant {
+        Instant::now() + self.later
+    }
+
+    /// The graphics driver stops working. Every device is lost and stays so.
+    fn crash(&mut self) {
+        let now = self.now();
+        for device in self.devices.drain(..).filter_map(|d| d.upgrade()) {
+            device.store(true, Ordering::SeqCst);
+            self.losses.push(now);
+        }
+    }
+
+    /// Windows stops the whole PC when this is more than five.
+    fn most_lost_in_a_minute(&self) -> usize {
+        let minute = Duration::from_secs(60);
+        let from = |first: &Instant| {
+            let after = self.losses.iter().filter(|at| *at >= first);
+            after.take_while(|at| **at - *first < minute).count()
+        };
+        self.losses.iter().map(from).max().unwrap_or(0)
+    }
+}
+
 struct FakeMachine(Arc<Mutex<Pc>>);
 
 struct FakeScreen {
@@ -101,7 +146,7 @@ struct FakeScreen {
     next: Instant,
     /// When the newest picture came, until it goes to the encoder.
     came: Option<Instant>,
-    lost: bool,
+    lost: Arc<AtomicBool>,
 }
 
 struct FakeCoder {
@@ -131,25 +176,33 @@ impl Machine for FakeMachine {
     }
 
     fn now(&self) -> Instant {
-        Instant::now() + lock(&self.0).later
+        lock(&self.0).now()
     }
 
     fn open(&mut self, method: Method, show_cursor: bool) -> Result<FakeScreen, OpenError> {
         let mut pc = lock(&self.0);
         pc.opened.push(method);
-        let error = |reason: &str, capture| {
+        let error = |reason: &str, capture, lost| {
             Err(OpenError {
                 reason: reason.into(),
                 capture,
+                lost,
             })
         };
         if pc.unplugged {
-            return error("DISPLAY1 is gone", false);
+            return error("DISPLAY1 is gone", false, false);
+        }
+        let lost = Arc::new(AtomicBool::new(false));
+        pc.devices.push(Arc::downgrade(&lost));
+        if let Some(Killer::Opening | Killer::Opened) = pc.killer {
+            pc.crash();
+        }
+        if pc.killer == Some(Killer::Opening) {
+            return error("the device was removed", true, true);
         }
         if pc.wont_open.contains(&method) {
-            return error("this way of capturing is broken", true);
+            return error("this way of capturing is broken", true, false);
         }
-        pc.lost = false;
         pc.cursor = show_cursor;
         Ok(FakeScreen {
             pc: self.0.clone(),
@@ -157,7 +210,7 @@ impl Machine for FakeMachine {
             given: 0,
             next: Instant::now(),
             came: None,
-            lost: false,
+            lost,
         })
     }
 }
@@ -177,13 +230,12 @@ impl Screen for FakeScreen {
         while lock(&self.pc).hangs {
             std::thread::sleep(Duration::from_millis(5));
         }
+        if self.lost() {
+            return Ok(Seen::Recreate);
+        }
         let (moving, blank, age) = {
             let mut pc = lock(&self.pc);
             assert!(!pc.panics, "this is part of the test");
-            if pc.lost {
-                self.lost = true;
-                return Ok(Seen::Recreate);
-            }
             if pc.fails.contains(&self.method) {
                 return Err("the capture broke".into());
             }
@@ -218,7 +270,7 @@ impl Screen for FakeScreen {
     }
 
     fn lost(&self) -> bool {
-        self.lost || lock(&self.pc).lost
+        self.lost.load(Ordering::SeqCst)
     }
 
     fn open_coder(
@@ -239,18 +291,25 @@ impl Screen for FakeScreen {
             (pc.encoder[which], pc.open_time[which], pc.encode_time)
         };
         std::thread::sleep(open_time);
+        if self.lost() {
+            return Err("the device was removed".into());
+        }
         while kind == Encoder::HangsOpening && !lock(&self.pc).over {
             std::thread::sleep(Duration::from_millis(50));
         }
         if matches!(kind, Encoder::WontOpen | Encoder::HangsOpening) {
             return Err("there is no such encoder".into());
         }
+        if kind == Encoder::KillsDeviceOpening {
+            lock(&self.pc).crash();
+        }
         let (pictures, waiting) = mpsc::channel::<(Instant, bool)>();
         let inside = Arc::new(AtomicU32::new(0));
         let broken = Arc::new(AtomicBool::new(false));
-        let (taken, breaks) = (inside.clone(), broken.clone());
+        let (taken, breaks, pc) = (inside.clone(), broken.clone(), self.pc.clone());
         std::thread::spawn(move || {
             let mut held = None;
+            let mut given = 0;
             for picture in waiting {
                 std::thread::sleep(encode_time);
                 let (captured_at, key) = match kind {
@@ -275,8 +334,13 @@ impl Screen for FakeScreen {
                     captured_at,
                     encoded_at: Instant::now(),
                 });
+                given += 1;
                 if kind == Encoder::Breaks {
                     breaks.store(true, Ordering::SeqCst);
+                }
+                if kind == Encoder::KillsDeviceLater && given == 3 {
+                    lock(&pc).crash();
+                    break;
                 }
             }
         });
@@ -291,12 +355,17 @@ impl Screen for FakeScreen {
 
     fn prepare(&mut self) -> Result<(), String> {
         assert!(self.given > 0, "no picture yet");
+        let mut pc = lock(&self.pc);
+        if pc.killer == Some(Killer::Converting) {
+            pc.crash();
+            return Err("the device was removed".into());
+        }
         Ok(())
     }
 
     fn submit(&mut self, coder: &FakeCoder, captured_at: Instant, key: bool) -> Result<(), String> {
         if coder.kind == Encoder::KillsDevice {
-            lock(&self.pc).lost = true;
+            lock(&self.pc).crash();
         }
         if self.lost() {
             return Err("the device was removed".into());
@@ -319,6 +388,9 @@ impl Drop for FakeCoder {
         let time = {
             let mut pc = lock(&self.pc);
             pc.closed += 1;
+            if pc.killer == Some(Killer::Closing) {
+                pc.crash();
+            }
             pc.close_time
         };
         if self.kind == Encoder::Silent {
@@ -464,10 +536,12 @@ impl Test {
                 close_time: Duration::ZERO,
                 encode_time: Duration::ZERO,
                 unplugged: false,
-                lost: false,
+                killer: None,
                 hangs: false,
                 over: false,
                 panics: false,
+                devices: Vec::new(),
+                losses: Vec::new(),
                 closed: 0,
                 opened: Vec::new(),
                 encoders: Vec::new(),
@@ -853,7 +927,7 @@ fn a_stream_that_opens_the_screen_again_may_return_to_the_better_encoder() {
         // Returns the encoder that is opened for the new screen.
         let new_screen = || {
             let before = t.encoders().len();
-            t.pc().lost = true;
+            t.pc().crash();
             wait_until("a new encoder", || t.encoders().len() > before);
             t.viewer.wait_for_frames(3);
             assert_eq!(t.encoders().len(), before + 1);
@@ -938,7 +1012,7 @@ fn a_blocked_network_is_not_the_encoders_fault() {
     let stream = t.start();
     t.viewer.wait_for_frames(3);
     t.viewer.backlog.store(5, Ordering::SeqCst);
-    t.pc().lost = true;
+    t.pc().crash();
     wait_until("the new encoder", || t.encoders().len() >= 2);
     // Longer than an encoder may be silent.
     std::thread::sleep(STALL_TIME + Duration::from_millis(700));
@@ -950,7 +1024,8 @@ fn a_blocked_network_is_not_the_encoders_fault() {
 
     // Nor does it say anything when the viewer leaves meanwhile.
     t.viewer.backlog.store(5, Ordering::SeqCst);
-    t.pc().lost = true;
+    t.pc().later = Duration::from_secs(3600);
+    t.pc().crash();
     wait_until("the new encoder", || t.encoders().len() >= 3);
     std::thread::sleep(Duration::from_millis(1500));
     drop(stream);
@@ -1230,7 +1305,7 @@ fn nothing_queues_behind_a_slow_encoder_or_viewer() {
 }
 
 #[test]
-fn a_lost_device_starts_everything_again() {
+fn a_driver_that_crashes_once_an_hour_keeps_its_encoder() {
     let t = Test::new();
     let stream = t.start();
     // More often than the stream puts up with in a row. There is always video in between.
@@ -1238,13 +1313,260 @@ fn a_lost_device_starts_everything_again() {
         t.viewer.wait_for_keyframes(keys);
         t.viewer.wait_for_frames(5);
         if keys < 17 {
-            t.pc().lost = true;
+            t.pc().later += Duration::from_secs(3600);
+            t.pc().crash();
         }
     }
     assert_eq!(t.pc().opened, [Wgc; 17]);
     let hardware = [(H264, false); 17];
     assert_eq!(t.encoders(), hardware, "it is not to blame");
     assert!(stream.stats().hardware);
+
+    // Nor is it when that happens to the viewer of each hour right at the beginning.
+    drop(stream);
+    t.pc().encoders.clear();
+    for _ in 0..5 {
+        t.pc().later += Duration::from_secs(3600);
+        let _stream = t.start();
+        t.viewer.wait_for_frames(3);
+        t.pc().crash();
+        t.viewer.wait_for_keyframes(t.viewer.keys() + 1);
+    }
+    assert_eq!(t.encoders(), [(H264, false); 10]);
+}
+
+/// What a viewer reads when no device may be made for a while.
+const WAIT: &str = "Try again in";
+
+/// Lets the viewer connect. Returns the encoders that were opened for it and, if it did not get a
+/// lasting picture, what it was told.
+fn connect(t: &Test) -> (Vec<(VideoCodec, bool)>, Option<String>) {
+    t.pc().encoders.clear();
+    lock(&t.viewer.got).failed.clear();
+    let screens = t.pc().opened.len();
+    let begin = Instant::now();
+    let stream = t.start();
+    let lasts = || stream.stats().frames_encoded >= 20;
+    let failed = || lock(&t.viewer.got).failed.first().cloned();
+    wait_until("a picture or a reason", || lasts() || failed().is_some());
+    let failed = failed();
+    if let Some(reason) = failed.as_ref().filter(|r| r.contains(WAIT)) {
+        assert_eq!(&stream.stats().error, reason, "for the host's status");
+        let at_once = t.pc().opened.len() == screens;
+        let in_time = begin.elapsed() < NO_PICTURE;
+        assert!(in_time || !at_once, "the viewer is gone by then");
+    }
+    drop(stream);
+    (t.encoders(), failed)
+}
+
+fn assert_waits(told: Option<String>) {
+    let told = told.expect("the stream goes on");
+    assert!(told.contains("The graphics driver"), "{told}");
+    assert!(told.contains(WAIT), "{told}");
+}
+
+/// A viewer for this format, which plays H.264 as well.
+fn viewer_for(codec: VideoCodec) -> Test {
+    let mut t = Test::new();
+    (t.codec, t.fallback) = (codec, (codec == H265).then_some(H264));
+    t
+}
+
+#[test]
+fn an_encoder_that_ends_the_driver_twice_makes_way_for_the_next() {
+    const H265_HARD: (VideoCodec, bool) = (H265, false);
+    const HARD: (VideoCodec, bool) = (H264, false);
+    const SOFT: (VideoCodec, bool) = (H264, true);
+    let (later, opening) = (Encoder::KillsDeviceLater, Encoder::KillsDeviceOpening);
+    for (kills, returns) in [
+        (later, false),
+        (later, true),
+        (opening, false),
+        (opening, true),
+    ] {
+        for (codec, encoder, opened) in [
+            (
+                H264,
+                software_works_and_hardware(kills),
+                &[HARD, HARD, SOFT][..],
+            ),
+            (
+                H265,
+                [kills, Encoder::Works, Encoder::Works],
+                &[H265_HARD, H265_HARD, HARD],
+            ),
+        ] {
+            let what = format!("{kills:?}, {codec:?}, returns: {returns}");
+            let t = viewer_for(codec);
+            let stream = if returns {
+                t.pc().encoder = software_works_and_hardware(Encoder::WontOpen);
+                let stream = t.start();
+                t.viewer.wait_for_frames(3);
+                assert!(!stream.stats().hardware);
+                let mut pc = t.pc();
+                pc.encoders.clear();
+                pc.encoder = encoder;
+                // The display gets another size.
+                (pc.later, pc.recreates) = (Duration::from_secs(310), 1);
+                stream
+            } else {
+                t.pc().encoder = encoder;
+                t.start()
+            };
+            wait_until(&what, || t.encoders().len() >= opened.len());
+            t.viewer.wait_for_frames(20);
+            assert_eq!(t.encoders(), opened, "{what}");
+            assert_eq!(t.pc().losses.len(), 2, "{what}");
+            let s = stream.stats();
+            assert_eq!(s.error, "The graphics driver stopped working");
+            drop(stream);
+            // The next viewer begins with what works.
+            assert_eq!(connect(&t), (vec![opened[2]], None), "{what}");
+        }
+    }
+
+    // Where there is no next one, the driver is not ended a third time.
+    let mut t = Test::new();
+    (t.codec, t.pc().encoder) = (H265, [later; 3]);
+    let (opened, told) = connect(&t);
+    assert_eq!(opened, [H265_HARD, H265_HARD]);
+    let told = told.expect("the stream goes on");
+    assert!(told.contains("cannot encode H.265"), "{told}");
+}
+
+#[test]
+fn a_viewer_with_two_bad_encoders_gets_a_picture_after_the_minute() {
+    for returns in [false, true] {
+        let t = viewer_for(H265);
+        t.pc().encoder = software_works_and_hardware(Encoder::WontOpen);
+        if returns {
+            let _stream = t.start();
+            t.viewer.wait_for_frames(3);
+            t.pc().later = Duration::from_secs(310);
+        }
+        t.pc().encoder = software_works_and_hardware(Encoder::KillsDeviceLater);
+        let (opened, told) = connect(&t);
+        assert_eq!(opened, [(H265, false), (H265, false), (H264, false)]);
+        assert_waits(told);
+        for _ in 0..10 {
+            t.pc().later += Duration::from_secs(5);
+            let (opened, told) = connect(&t);
+            assert_eq!(opened, [], "no device in this minute");
+            assert_waits(told);
+        }
+        t.pc().later += Duration::from_secs(10);
+        assert_eq!(connect(&t), (vec![(H264, false), (H264, true)], None));
+        assert_eq!(connect(&t), (vec![(H264, true)], None));
+        assert_eq!(t.pc().most_lost_in_a_minute(), 3);
+    }
+}
+
+#[test]
+fn the_driver_is_never_lost_more_than_three_times_in_a_minute() {
+    let every = |encoder| (None, [encoder; 3]);
+    let killer = |killer| (Some(killer), [Encoder::Works; 3]);
+    let mut runs = Vec::new();
+    for (killer, encoder) in [
+        every(Encoder::KillsDeviceLater),
+        every(Encoder::KillsDevice),
+        every(Encoder::KillsDeviceOpening),
+        killer(Killer::Opening),
+        killer(Killer::Opened),
+        killer(Killer::Converting),
+        killer(Killer::Closing),
+    ] {
+        for codec in [H264, H265] {
+            runs.push(std::thread::spawn(move || {
+                let what = format!("{killer:?}, {encoder:?}, {codec:?}");
+                let t = viewer_for(codec);
+                {
+                    let mut pc = t.pc();
+                    (pc.killer, pc.encoder) = (killer, encoder);
+                }
+                let mut refused = 0;
+                // A viewer that tries again every seven seconds, for a quarter of an hour.
+                for _ in 0..130 {
+                    let before = t.pc().opened.len();
+                    let (_, told) = connect(&t);
+                    if t.pc().opened.len() == before {
+                        assert!(told.is_some());
+                        refused += 1;
+                    }
+                    // Also the viewer of the third loss, whatever else ended its stream.
+                    let now = t.pc().now();
+                    let paused = lock(&t.known).pause(now).is_some();
+                    if paused && told.is_some() {
+                        assert_waits(told);
+                    }
+                    t.pc().later += Duration::from_secs(7);
+                }
+                let pc = t.pc();
+                let most = pc.most_lost_in_a_minute();
+                // Three, and it is not given up for ever either.
+                let good = most == 3 && pc.losses.len() >= 30 && refused >= 50;
+                let lost = pc.losses.len();
+                (!good).then(|| {
+                    format!("{what}: {most} in a minute, {lost} in all, {refused} refused")
+                })
+            }));
+        }
+    }
+    let bad: Vec<String> = runs.into_iter().filter_map(|r| r.join().unwrap()).collect();
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+#[test]
+fn a_second_stream_can_only_add_the_device_it_has() {
+    let t = Test::new();
+    t.pc().encoder = [Encoder::KillsDeviceLater; 3];
+    let _streams = [t.start(), t.start()];
+    t.viewer.wait("both ends", |got| got.failed.len() == 2);
+    let lost = t.pc().losses.len();
+    assert!((3..=4).contains(&lost), "{lost}");
+}
+
+#[test]
+fn a_lost_device_that_no_encoder_had_to_do_with_leaves_the_hardware_in() {
+    for killer in [Killer::Opening, Killer::Opened, Killer::Converting] {
+        let t = Test::new();
+        t.pc().killer = Some(killer);
+        let (_, told) = connect(&t);
+        assert_waits(told);
+        assert_eq!(t.pc().losses.len(), 3);
+        t.pc().killer = None;
+        t.pc().later = Duration::from_secs(61);
+        assert_eq!(connect(&t), (vec![(H264, false)], None), "{killer:?}");
+    }
+}
+
+#[test]
+fn a_loss_that_the_stream_has_no_time_to_notice_counts_as_well() {
+    let t = Test::new();
+    t.pc().killer = Some(Killer::Closing);
+    let hardware = (vec![(H264, false)], None);
+    // The viewer leaves, and only then the driver stops working.
+    assert_eq!(connect(&t), hardware);
+    assert_eq!(connect(&t), hardware);
+    assert_eq!(connect(&t), (vec![(H264, true)], None), "the next encoder");
+    assert_waits(connect(&t).1);
+    // Another display does not make the driver better.
+    t.pc().parts = "another display";
+    assert_waits(connect(&t).1);
+
+    // An encoder reports an error, and the driver stops working only then. The next encoder has
+    // nothing to do with that.
+    for (bad, tries) in [(Encoder::Breaks, 2), (Encoder::KeyWithoutSets, 1)] {
+        let t = Test::new();
+        {
+            let mut pc = t.pc();
+            pc.encoder = software_works_and_hardware(bad);
+            pc.killer = Some(Killer::Closing);
+        }
+        let mut opened = vec![(H264, false); tries];
+        opened.push((H264, true));
+        assert_eq!(connect(&t), (opened, None), "{bad:?}");
+    }
 }
 
 #[test]
@@ -1252,10 +1574,11 @@ fn a_device_that_is_lost_before_the_first_picture_says_nothing_about_the_encoder
     let t = Test::new();
     t.pc().blank = vec![Wgc];
     let stream = t.start();
-    wait_until("an encoder", || !t.encoders().is_empty());
+    wait_until("an encoder", || !stream.stats().backend.is_empty());
     {
         let mut pc = t.pc();
-        (pc.lost, pc.blank) = (true, Vec::new());
+        pc.blank = Vec::new();
+        pc.crash();
     }
     t.viewer.wait_for_frames(3);
     assert_eq!(t.encoders(), [(H264, false); 2]);

@@ -229,6 +229,26 @@ impl From<EncoderKind> for Way {
 /// How long a failure is remembered.
 const REMEMBERED: Duration = Duration::from_secs(5 * 60);
 
+/// After so many lost graphics devices within `LOST_TIME`, no device is made for as long again.
+/// Windows stops the whole PC when it has to reset the graphics driver for the sixth time within
+/// a minute (TdrLimitCount and TdrLimitTime in Microsoft's "Timeout Detection and Recovery"), and
+/// other programs can have a share in that.
+const MOST_LOST: usize = 3;
+const LOST_TIME: Duration = Duration::from_secs(60);
+/// What the viewer and the status say about a lost device.
+pub const DEVICE_LOST: &str = "The graphics driver stopped working";
+
+/// What the encoder can have to do with the loss of the graphics device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blame {
+    /// There is none, or it has had no picture to encode yet.
+    None,
+    /// It did not open, or it got a picture and gave none.
+    Sure,
+    /// It was opened at this time, and that has just happened or it gave pictures since.
+    Maybe(Instant),
+}
+
 /// What failed a short while ago. A viewer without a picture connects anew after 4, 6 and 8
 /// seconds and then gives up, and every connection is a new stream, which must not lose the same
 /// time again. The rules, for encoders and ways of capturing alike:
@@ -244,6 +264,14 @@ const REMEMBERED: Duration = Duration::from_secs(5 * 60);
 ///   be gone by then: another program had the encoder, for example. An encoder also when it gives
 ///   a picture, which it can if some viewer plays nothing else.
 /// - Not remembered is a capture that fails while the display may still be waking up.
+/// - An encoder that loses the graphics device with its first picture has failed. One that loses it
+///   when it is opened, or after it gave pictures, has failed the second time that this happens
+///   within `REMEMBERED`. It does not count if the encoder was opened `REMEMBERED` ago or longer: a
+///   game that crashes and a new driver end the device as well. The time is that long because an
+///   encoder that does it every other minute is of no use either.
+/// - Whatever the cause, over all streams: after `MOST_LOST` lost devices within `LOST_TIME` no
+///   stream makes another one for `LOST_TIME`. It ends and says so. The device that a second
+///   stream has at that moment, while one viewer replaces another, can still be one more.
 ///
 /// A stream asks when it starts and when it opens the screen again after a picture. In between it
 /// stays with what works, so one that is in software may stay there much longer than `REMEMBERED`.
@@ -254,6 +282,10 @@ pub struct Known {
     failures: Vec<Failure>,
     /// Encoders that are being opened, each as the failure that it will be if that does not end.
     opening: Vec<Failure>,
+    /// Encoders that have lost the device once.
+    suspects: Vec<Failure>,
+    /// When devices were lost, as far as `LOST_TIME` before the last time.
+    lost: Vec<Instant>,
 }
 
 struct Failure {
@@ -270,6 +302,8 @@ impl Known {
         if self.parts != hardware.all {
             *self = Self {
                 parts: hardware.all.clone(),
+                // Windows goes on counting them.
+                lost: std::mem::take(&mut self.lost),
                 ..Self::default()
             };
         }
@@ -284,6 +318,7 @@ impl Known {
     /// Drops what is too old.
     pub fn forget(&mut self, now: Instant) {
         self.failures.retain(|f| f.age(now) < REMEMBERED);
+        self.suspects.retain(|f| f.age(now) < REMEMBERED);
     }
 
     fn remember(&mut self, failure: Failure) {
@@ -339,6 +374,54 @@ impl Known {
         if let Some(late) = note.filter(|f| f.age(now) >= STALL_TIME) {
             self.remember(late);
         }
+    }
+
+    /// Call once for each graphics device that is lost, whatever was the reason.
+    pub fn device_lost(&mut self, now: Instant) {
+        self.lost
+            .retain(|at| now.saturating_duration_since(*at) < LOST_TIME);
+        self.lost.push(now);
+    }
+
+    /// Why no graphics device may be made now, for the viewer.
+    pub fn pause(&self, now: Instant) -> Option<String> {
+        let last = self.lost.last().filter(|_| self.lost.len() >= MOST_LOST)?;
+        let left = LOST_TIME.saturating_sub(now.saturating_duration_since(*last));
+        (!left.is_zero()).then(|| {
+            format!(
+                "{DEVICE_LOST} {} times within a minute. If that goes on, Windows stops the whole \
+                 PC, so there is no video for now. Try again in {} s.",
+                self.lost.len(),
+                left.as_secs_f64().ceil()
+            )
+        })
+    }
+
+    /// Call when the device was lost while this encoder was open or being opened. True when the
+    /// encoder has failed with that.
+    pub fn blame(&mut self, card: &str, kind: EncoderKind, blame: Blame, now: Instant) -> bool {
+        self.forget(now);
+        let failed = match blame {
+            Blame::None => false,
+            Blame::Sure => true,
+            Blame::Maybe(opened) if now.saturating_duration_since(opened) >= REMEMBERED => false,
+            Blame::Maybe(_) => {
+                let before = self.suspects.len();
+                self.suspects.retain(|f| !f.is(card, kind.into()));
+                let again = self.suspects.len() < before;
+                self.suspects.push(Failure {
+                    card: card.into(),
+                    way: kind.into(),
+                    reason: DEVICE_LOST.into(),
+                    at: now,
+                });
+                again
+            }
+        };
+        if failed {
+            self.failed(card, kind, DEVICE_LOST, now);
+        }
+        failed
     }
 }
 
@@ -1383,6 +1466,76 @@ mod tests {
         known.worked("a", HARD_H265);
         known.opened("a", HARD_H265, later, later + ms(5000));
         assert_eq!(encoders(&known, &ALL).0, ALL);
+    }
+
+    #[test]
+    fn an_encoder_that_loses_the_device_twice_has_failed() {
+        let (t0, five) = (Instant::now(), Duration::from_secs(300));
+        let mut known = known("one display", t0);
+        // Before its first picture it is not to blame, or it certainly is.
+        assert!(!known.blame("a", HARD_H265, Blame::None, t0));
+        assert!(!known.blame("a", HARD_H265, Blame::None, t0));
+        assert_eq!(encoders(&known, &ALL).0, ALL);
+        assert!(known.blame("a", HARD_H265, Blame::Sure, t0));
+        let order = [HARD_H264, SOFT_H264, HARD_H265];
+        assert_eq!(encoders(&known, &ALL), (order.into(), DEVICE_LOST.into()));
+
+        // After pictures the second time decides. That it gives some again changes nothing.
+        let t1 = t0 + five;
+        let soon = Blame::Maybe(t1);
+        assert!(!known.blame("a", HARD_H265, soon, t1 + ms(1)));
+        known.worked("a", HARD_H265);
+        assert!(!known.blame("a", HARD_H264, soon, t1 + ms(2)), "another");
+        assert!(!known.blame("b", HARD_H265, soon, t1 + ms(2)), "another");
+        assert_eq!(encoders(&known, &ALL).0, ALL);
+        assert!(known.blame("a", HARD_H265, soon, t1 + five - ms(1)));
+        assert_eq!(encoders(&known, &ALL).0[2], HARD_H265);
+
+        // Neither a loss long after it was opened counts, nor one long after the first.
+        let t2 = t1 + 2 * five;
+        for i in 0..5 {
+            let at = t2 + ms(i);
+            assert!(!known.blame("a", HARD_H265, Blame::Maybe(at - five), at));
+        }
+        for i in 0..5 {
+            let at = t2 + i as u32 * five;
+            assert!(!known.blame("a", HARD_H265, Blame::Maybe(at), at));
+        }
+    }
+
+    #[test]
+    fn after_three_lost_devices_there_is_none_for_a_minute() {
+        let (t0, minute) = (Instant::now(), Duration::from_secs(60));
+        let mut known = known("one display", t0);
+        assert_eq!(known.pause(t0), None);
+        known.device_lost(t0);
+        known.device_lost(t0 + ms(1000));
+        assert_eq!(known.pause(t0 + ms(1000)), None);
+        known.device_lost(t0 + ms(2000));
+        // Neither a display that comes or goes nor time that others need ends it.
+        starts(&mut known, "two displays", t0 + ms(2000));
+        let text = |known: &Known, after| known.pause(t0 + ms(after)).unwrap_or_default();
+        let all = text(&known, 2000);
+        assert!(all.starts_with(DEVICE_LOST), "{all}");
+        assert!(all.contains("3 times"), "{all}");
+        assert!(all.contains("Try again in 60 s."), "{all}");
+        assert!(text(&known, 41_500).contains("in 21 s."));
+        assert!(text(&known, 61_999).contains("in 1 s."));
+        assert_eq!(text(&known, 62_000), "");
+
+        // From then on it takes three new ones.
+        let t1 = t0 + ms(2000) + minute;
+        known.device_lost(t1);
+        known.device_lost(t1);
+        assert_eq!(known.pause(t1), None);
+        known.device_lost(t1 + minute - ms(1));
+        assert!(known.pause(t1 + minute).is_some());
+        // Never more than two in a minute.
+        let t2 = t1 + 3 * minute;
+        for i in 0..20 {
+            known.device_lost(t2 + i * minute / 2);
+            assert_eq!(known.pause(t2 + i * minute / 2), None);
+        }
     }
 
     #[test]

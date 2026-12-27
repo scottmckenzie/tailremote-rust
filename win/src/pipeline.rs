@@ -25,14 +25,14 @@ use crate::convert::Converter;
 use crate::display::{Display, create_device, displays, place};
 use crate::encode::{Encoder, EncoderConfig};
 use crate::mouse::{self, Mouse};
-use crate::policy::{CaptureChoice, Hardware, Known, Method, Rect, offered_codecs};
+use crate::policy::{CaptureChoice, DEVICE_LOST, Hardware, Known, Method, Rect, offered_codecs};
 use crate::stream::{self, Coder, Machine, OpenError, Screen, Seen, Setup};
 use crate::sys::{finish_within, wide};
 use protocol::media::{
     DisplayInfo, EncodedFrame, FrameSink, InputSink, Platform, StreamSettings, VideoCodec,
     VideoStream,
 };
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
@@ -71,15 +71,16 @@ impl WindowsPlatform {
     /// `codec` is the only format to offer, if given. Opens an H.265 encoder to see whether that
     /// works, which can take a second.
     pub fn new(capture: CaptureChoice, codec: Option<VideoCodec>) -> Self {
+        let known = Arc::default();
         let no_h265 = match codec {
             Some(VideoCodec::H264) => None,
-            _ => try_h265().err(),
+            _ => try_h265(&known).err(),
         };
         Self {
             capture,
             codecs: offered_codecs(codec, no_h265.is_none()),
             no_h265,
-            known: Arc::default(),
+            known,
         }
     }
 
@@ -137,15 +138,21 @@ impl Platform for WindowsPlatform {
     }
 }
 
-/// Whether a hardware encoder for H.265 opens on a card that drives a display.
-fn try_h265() -> Result<(), String> {
+/// Whether a hardware encoder for H.265 opens on a card that drives a display. A device that is
+/// lost by that counts like one of a stream.
+fn try_h265(known: &Arc<Mutex<Known>>) -> Result<(), String> {
     let (result, tried) = mpsc::channel();
+    let known = known.clone();
     let work = move || {
+        let known = || known.lock().unwrap_or_else(PoisonError::into_inner);
         let mut last = Err("no display is connected".to_string());
         for display in displays() {
+            if known().pause(Instant::now()).is_some() {
+                break;
+            }
             last = create_device(&display.adapter).and_then(|device| {
                 let config = EncoderConfig {
-                    device,
+                    device: device.clone(),
                     codec: VideoCodec::H265,
                     software: false,
                     width: 1280,
@@ -153,7 +160,12 @@ fn try_h265() -> Result<(), String> {
                     fps: 60,
                     bitrate: 10_000_000,
                 };
-                Encoder::open(config, Box::new(|_| {})).map(drop)
+                let opened = Encoder::open(config, Box::new(|_| {})).map(drop);
+                if is_lost(&device) {
+                    known().device_lost(Instant::now());
+                    return Err(DEVICE_LOST.into());
+                }
+                opened
             });
             if last.is_ok() {
                 break;
@@ -259,7 +271,13 @@ impl Machine for Pc {
     }
 
     fn open(&mut self, method: Method, show_cursor: bool) -> Result<PcScreen, OpenError> {
-        let error = |capture| move |reason| OpenError { reason, capture };
+        let error = |capture| {
+            move |reason| OpenError {
+                reason,
+                capture,
+                lost: false,
+            }
+        };
         let gone = || error(false)(format!("{} is gone", self.display));
         // Looked up again each time: after a change everything about it can be different.
         let displays = self.listed.take().unwrap_or_else(displays);
@@ -267,6 +285,14 @@ impl Machine for Pc {
         let display = display.ok_or_else(gone)?;
         let place = place(display.monitor).ok_or_else(gone)?;
         let device = create_device(&display.adapter).map_err(error(false))?;
+        let error = |capture| {
+            let device = &device;
+            move |reason| OpenError {
+                reason,
+                capture,
+                lost: is_lost(device),
+            }
+        };
         // Encoders take only even sizes. The converter scales away the odd row or column.
         let size = (
             (display.info.pixel_width & !1).max(2),
@@ -293,6 +319,13 @@ impl Machine for Pc {
             steps: tests::Steps::default(),
         })
     }
+}
+
+/// Whether the driver has given this device up. Nothing brings it back then. A display that is
+/// gone, changed or asleep does not do that.
+fn is_lost(device: &ID3D11Device) -> bool {
+    // SAFETY: a plain call on a live interface.
+    unsafe { device.GetDeviceRemovedReason() }.is_err()
 }
 
 /// One display with the device, the capture and the converter for it.
@@ -350,8 +383,7 @@ impl Screen for PcScreen {
     }
 
     fn lost(&self) -> bool {
-        // SAFETY: a plain call on a live interface.
-        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+        is_lost(&self.device)
     }
 
     fn open_coder(
