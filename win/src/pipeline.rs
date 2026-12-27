@@ -9,6 +9,8 @@
 //   encoder. It drops them when the display changes, and all of them at the end.
 // - "encoder" belongs to the encoder (encode.rs). It takes the encoded frames and passes them to
 //   the `FrameSink`. It uses the device too, which Direct3D locks (`display::multithread`).
+// - The session's thread calls `start_video`, and afterwards it sends the frames. Every picture
+//   passes through this one, "video" and "encoder", so all three have a higher priority.
 // - Windows has a thread of its own that says when WGC has a picture (capture/wgc.rs).
 //
 // The end: dropping the stream sets a flag and waits for "video-watch". "video" sees the flag
@@ -30,7 +32,9 @@ use crate::policy::{
     offered_codecs,
 };
 use crate::stream::{self, Closing, Coder, Device, Machine, OpenError, Screen, Seen, Setup};
-use crate::sys::{finish_within, left_behind, let_go_of_closed, removed_reason, wide};
+use crate::sys::{
+    finish_within, left_behind, let_go_of_closed, raise_this_thread, removed_reason, wide,
+};
 use protocol::media::{
     DisplayInfo, EncodedFrame, FrameSink, InputSink, Platform, StreamSettings, VideoCodec,
     VideoStream,
@@ -46,9 +50,9 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::SystemInformation::{ComputerNameDnsHostname, GetComputerNameExW};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-    ProcessPowerThrottling, SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    ProcessPowerThrottling, SetProcessInformation,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, SC_MONITORPOWER, SendNotifyMessageW, WM_SYSCOMMAND,
@@ -122,10 +126,10 @@ impl Platform for WindowsPlatform {
         let display = settings.display_id.clone();
         // Asked here, because the stream begins with an input event of its own.
         let awake = mouse::last_used().is_some_and(|ago| ago < JUST_USED);
+        // The caller is the session's thread, which later sends the pictures.
+        raise_this_thread();
         let machine = move || {
-            // SAFETY: the pseudo handle of this thread is always valid. When it fails, the
-            // thread has its normal priority, which only matters on a busy PC.
-            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            raise_this_thread();
             Pc {
                 display,
                 awake,
@@ -488,6 +492,9 @@ mod tests {
     use crate::testing::{is_wine, one_at_a_time, say, skipped};
     use protocol::media::has_parameter_sets;
     use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
 
     /// Where the milliseconds of each new picture went, in the order in which they passed.
     /// Only the films of the real screen write here, one at a time.
@@ -575,6 +582,8 @@ mod tests {
     }
 
     struct Frame {
+        /// It came on a thread with a higher priority.
+        raised: bool,
         key: bool,
         sets: bool,
         captured_at: Instant,
@@ -606,6 +615,7 @@ mod tests {
     impl FrameSink for Viewer {
         fn frame(&self, f: EncodedFrame) {
             self.lock().frames.push(Frame {
+                raised: is_raised(),
                 key: f.key,
                 sets: has_parameter_sets(f.codec, &f.data),
                 captured_at: f.captured_at,
@@ -622,6 +632,12 @@ mod tests {
             self.lock().failed.push(reason);
             self.changed.notify_all();
         }
+    }
+
+    fn is_raised() -> bool {
+        // SAFETY: the pseudo handle of this thread is always valid.
+        let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
+        priority == THREAD_PRIORITY_ABOVE_NORMAL.0
     }
 
     fn settings(display_id: &str) -> StreamSettings {
@@ -732,6 +748,7 @@ mod tests {
         assert_eq!(got.frames.len(), frames, "a frame after the end");
         assert_eq!(got.failed, [""; 0]);
         assert!(got.frames.iter().all(|f| f.sets || !f.key));
+        assert!(got.frames.iter().all(|f| f.raised), "the encoder's thread");
         assert!(rate > 5.0, "only {rate:.1} frames per second");
         say(&format!(
             "video chain {name}: {rate:.1} frames per second, capture to encoded {whole} ms \
@@ -765,9 +782,17 @@ mod tests {
         let _turn = one_at_a_time();
         let platform = WindowsPlatform::new(CaptureChoice::Auto, Some(VideoCodec::H264));
         let viewer = Arc::new(Viewer::default());
-        let stream = platform
-            .start_video(settings("DISPLAY99"), viewer.clone())
-            .unwrap();
+        // Another thread than that of the tests, which may be a raised one already.
+        let settings = settings("DISPLAY99");
+        let stream = std::thread::scope(|s| {
+            let start = || {
+                assert!(!is_raised());
+                let stream = platform.start_video(settings, viewer.clone());
+                assert!(is_raised(), "this thread also sends the pictures");
+                stream
+            };
+            s.spawn(start).join().unwrap().unwrap()
+        });
         viewer.wait("failure", |got| !got.failed.is_empty());
         assert_eq!(viewer.lock().failed, ["DISPLAY99 is gone"]);
         assert_eq!(stream.stats().error, "DISPLAY99 is gone");

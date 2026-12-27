@@ -13,7 +13,7 @@
 use crate::convert::{create_texture, describe, even, staging_texture, texture_desc};
 use crate::display::{has_video_support, multithread};
 use crate::policy::{SampleClock, parameter_sets};
-use crate::sys::{failed, finish_within, join_mta, wide};
+use crate::sys::{failed, finish_within, join_mta, raise_this_thread, wide};
 use protocol::media::{EncodedFrame, VideoCodec, has_parameter_sets};
 use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
@@ -597,6 +597,7 @@ fn run(shared: &Shared, mut output: Output, on_frame: &dyn Fn(EncodedFrame)) {
         }
     }
     let _ended = Ended(shared);
+    raise_this_thread();
     let result = match &shared.transform.events {
         Some(events) => follow_events(shared, events, &mut output, on_frame),
         None => feed_and_drain(shared, &mut output, on_frame),

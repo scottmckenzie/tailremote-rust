@@ -165,6 +165,8 @@ impl Platform for Manual {
         if self.refuse_video {
             return Err("no encoder".into());
         }
+        let thread = std::thread::current();
+        assert!(thread.name().is_some_and(|name| name.starts_with("rtc-")));
         self.told.lock().unwrap().push(format!(
             "start {} fallback {:?} fps {} bitrate {} cursor {}",
             s.codec.as_str(),

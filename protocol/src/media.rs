@@ -92,6 +92,8 @@ pub trait Platform: Send + Sync {
     fn displays(&self) -> Vec<DisplayInfo>;
     /// Best first.
     fn codecs(&self) -> Vec<VideoCodec>;
+    /// Called on the thread that sends this stream's frames, so that the platform can give it a
+    /// higher priority.
     fn start_video(
         &self,
         s: StreamSettings,

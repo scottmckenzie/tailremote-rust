@@ -22,7 +22,10 @@ use windows::Win32::System::Diagnostics::Debug::{
 use windows::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    TerminateProcess,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -171,6 +174,16 @@ pub(crate) fn let_go_of_closed(device: &ID3D11Device) {
             context.Flush();
         }
     }
+}
+
+/// Lets this thread run before those of normal priority, such as the game's that is being played.
+/// Only for a thread that every picture passes through and that does little for each. Upstream
+/// does the same with its one thread for capture and encoder. Not the whole process: an encoder in
+/// software has threads of its own, and with so much work they would slow the game down.
+pub(crate) fn raise_this_thread() {
+    // SAFETY: the pseudo handle of this thread is always valid. When it fails, the thread has its
+    // normal priority, which only matters on a busy PC.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
 }
 
 /// Windows strings in fixed arrays end at the first zero.
