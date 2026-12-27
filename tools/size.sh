@@ -119,13 +119,15 @@ check_imports() {
     echo "imports: $(tr '\n' ' ' <<<"$dlls")"
 }
 
-# They tell who built the program and how their folders are named.
+# They tell who built the program and how their folders are named. Windows' own can be written as
+# D:\a\b, D:/a/b and, in Git Bash, /d/a/b/. Addresses such as http://a/b/c have two slashes first.
 check_paths() {
-    local own found
+    local own found name='[A-Za-z0-9_. -]'
     own=$(printf '%s\n' "$HOME" "$PWD" "$(native "$HOME")" "$(native "$PWD")" | sort -u)
     found=$(
         texts | LC_ALL=C grep -F -e "$own" || true
-        texts | LC_ALL=C grep -E -e '/(home|root|Users)/' -e "[A-Za-z]:\\\\[A-Za-z0-9_. -]+\\\\[A-Za-z0-9_. -]{3}" || true
+        texts | LC_ALL=C grep -E -e '/(home|root|Users)/' \
+            -e "[A-Za-z]:[\\/]$name+[\\/]$name" -e "(^|[^/])/[a-z]/$name+/$name+/" || true
     )
     [ -z "$found" ] ||
         die "paths of the machine that built it are in the program:"$'\n'"$(sort -u <<<"$found" | cut -c1-200 | head -n 10)"
