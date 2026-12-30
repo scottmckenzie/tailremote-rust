@@ -12,7 +12,7 @@
 
 use crate::convert::{create_texture, describe, even, staging_texture, texture_desc};
 use crate::display::{has_video_support, multithread};
-use crate::policy::{SampleClock, parameter_sets};
+use crate::policy::{SampleClock, buffer_size, parameter_sets};
 use crate::sys::{failed, finish_within, join_mta, raise_this_thread, wide};
 use protocol::media::{EncodedFrame, VideoCodec, has_parameter_sets};
 use std::mem::ManuallyDrop;
@@ -61,22 +61,28 @@ pub struct EncoderConfig {
     pub bitrate: u32,
 }
 
+/// What encoders are told about quality against speed: 0 is the fastest, 100 the best. The same as
+/// upstream.
+pub(crate) const SPEED: u32 = 50;
+
 /// What only the self-test changes, to learn more from one run. The default is what the program
 /// uses.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(crate) struct Trial {
     /// A new input texture for every frame instead of the allocator's. Slow, but nothing can go
     /// wrong with using a texture again.
     pub fresh_textures: bool,
-    /// The buffer size of a hardware encoder in bytes instead of in bits.
-    pub buffer_in_bytes: bool,
+    /// Instead of `SPEED`.
+    pub speed: u32,
 }
 
-/// Half a second of video, as the number an encoder is given for its buffer size. Upstream gives
-/// hardware encoders bits. Microsoft's page for its own H.264 encoder says bytes; what drivers
-/// make of it is for the self-test to show.
-pub(crate) fn buffer_size(bitrate: u32, in_bytes: bool) -> u32 {
-    (bitrate / if in_bytes { 16 } else { 2 }).max(1)
+impl Default for Trial {
+    fn default() -> Self {
+        Self {
+            fresh_textures: false,
+            speed: SPEED,
+        }
+    }
 }
 
 pub struct Encoder {
@@ -931,7 +937,7 @@ impl Transform {
         self.set(
             "buffer size",
             &CODECAPI_AVEncCommonBufferSize,
-            buffer_size(bitrate, config.software || trial.buffer_in_bytes),
+            buffer_size(bitrate),
         );
         self.set_bitrate(bitrate);
         self.set("low latency", &CODECAPI_AVLowLatencyMode, true);
@@ -941,7 +947,7 @@ impl Transform {
             &CODECAPI_AVEncMPVGOPSize,
             keyframe_interval,
         );
-        self.set("speed", &CODECAPI_AVEncCommonQualityVsSpeed, 50u32);
+        self.set("speed", &CODECAPI_AVEncCommonQualityVsSpeed, trial.speed);
 
         self.set_types(config, trial, fps, bitrate)?;
 

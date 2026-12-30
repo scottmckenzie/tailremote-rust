@@ -13,7 +13,7 @@ use crate::capture::{Capture, Captured};
 use crate::checks::{self, CardEncoder, System, note_crashes};
 use crate::convert::{Converter, create_texture, describe, staging_texture, texture_desc};
 use crate::display::{Display, create_device, displays, find, has_video_support};
-use crate::encode::{Encoder, EncoderConfig, Trial, buffer_size};
+use crate::encode::{Encoder, EncoderConfig, SPEED, Trial};
 use crate::policy::{
     BARS, EncoderKind, Encoding, Method, Output, Pattern, Works, bt709, check_outputs,
     closing_line, enough_bits, filler, percentile, without_paths,
@@ -63,6 +63,8 @@ const FRAMES: usize = 240;
 const KEYS: [usize; 2] = [0, FRAMES / 2];
 const BITRATE: u32 = 40_000_000;
 const MAX_FPS: u32 = 120;
+/// Settings to compare with `SPEED`: one between it and the fastest, and the fastest.
+const FASTER: [u32; 2] = [25, 0];
 /// Time for all frames together. Only a slow software encoder comes near it.
 const SUBMIT_LIMIT: Duration = Duration::from_secs(20);
 const CREDIT_LIMIT: Duration = Duration::from_secs(2);
@@ -116,7 +118,7 @@ pub fn run_selftest(report: &mut dyn Write, show: fn(String)) -> bool {
             });
             if let Some((run, encoded)) = passed.filter(|_| !compared.contains(&codec)) {
                 compared.push(codec);
-                compare_buffer_sizes(&mut report, &target, run, &encoded);
+                compare_speeds(&mut report, &target, run, &encoded);
             }
         }
         first_that_passes(&mut report, &target, VideoCodec::H264, true);
@@ -203,32 +205,32 @@ fn first_that_passes(
     None
 }
 
-/// Repeats the run that passed with the other reading of the buffer size and shows both. Only a
-/// measurement: it says neither PASS nor FAIL.
-fn compare_buffer_sizes(report: &mut Report, target: &Target, run: Run, bits: &Encoded) {
-    let mut other = run;
-    other.trial.buffer_in_bytes = true;
-    let name = format!(
-        "buffer size comparison with {} on {}",
-        run.codec.as_str(),
-        target.id
-    );
-    let copy = target.clone();
+/// Repeats the run that passed with faster settings and shows them all. Only a measurement: it says
+/// neither PASS nor FAIL, and nothing about the picture, which may get worse.
+fn compare_speeds(report: &mut Report, target: &Target, run: Run, usual: &Encoded) {
+    let name = format!("speed setting with {} on {}", run.codec.as_str(), target.id);
     let encoder = run.encoder(target);
-    let Some(bytes) = report.run(&name, Some(&encoder), ENCODE_LIMIT, move |log| {
-        check_encoder(&copy, other, log)
-    }) else {
-        return;
-    };
-    report.line(&format!("MEASURED {name}:"));
-    let size = buffer_size(BITRATE, false);
-    report.line(&format!(
-        "  {size:8} (half the bitrate): {}",
-        bits.figures()
-    ));
-    let bytes = bytes.map_or_else(|e| format!("no result: {e}"), |b| b.figures());
-    let size = buffer_size(BITRATE, true);
-    report.line(&format!("  {size:8} (half a second in bytes): {bytes}"));
+    let mut lines = vec![format!("  {SPEED:3} (in use): {}", usual.figures())];
+    for speed in FASTER {
+        let mut other = run;
+        other.trial.speed = speed;
+        let copy = target.clone();
+        let result = report.run(
+            &format!("{name}: {speed}"),
+            Some(&encoder),
+            ENCODE_LIMIT,
+            move |log| check_encoder(&copy, other, log),
+        );
+        let Some(result) = result else {
+            break;
+        };
+        let figures = result.map_or_else(|e| format!("no result: {e}"), |r| r.figures());
+        lines.push(format!("  {speed:3}: {figures}"));
+    }
+    report.line(&format!("MEASURED {name}, 0 is the fastest:"));
+    for line in lines {
+        report.line(&line);
+    }
 }
 
 /// This PC, for the checks.
@@ -824,6 +826,7 @@ struct Got {
 /// What one run of an encoder showed.
 struct Encoded {
     summary: String,
+    fps: f64,
     megabits: f64,
     first_bytes: usize,
     largest_later: usize,
@@ -843,12 +846,14 @@ impl Encoded {
     /// For comparing two runs.
     fn figures(&self) -> String {
         format!(
-            "{:.1} Mbit/s, first keyframe {} kB, largest later frame {} kB, p50 {}, p95 {}, {}",
+            "{:.1} frames per second, p50 {}, p95 {}, {:.1} Mbit/s, first keyframe {} kB, largest \
+             later frame {} kB, {}",
+            self.fps,
+            ms(self.p50),
+            ms(self.p95),
             self.megabits,
             self.first_bytes / 1000,
             self.largest_later / 1000,
-            ms(self.p50),
-            ms(self.p95),
             match &self.reported_buffer {
                 Ok(size) => format!("driver reports buffer size {size}"),
                 Err(e) => format!("driver does not report its buffer size ({e})"),
@@ -1018,10 +1023,10 @@ fn check_encoder(target: &Target, run: Run, log: &Log<Encoded>) -> Result<Encode
         ));
     }
     let megabits = bytes as f64 * 8.0 / took.as_secs_f64() / 1e6;
+    let frame_rate = FRAMES as f64 / took.as_secs_f64();
     let (p50, p95) = (percentile(&times, 50), percentile(&times, 95));
     let summary = format!(
-        "{width}x{height} at {:.1} of {fps} frames per second, time p50 {} p95 {}, {:.1} of {} Mbit/s",
-        FRAMES as f64 / took.as_secs_f64(),
+        "{width}x{height} at {frame_rate:.1} of {fps} frames per second, time p50 {} p95 {}, {:.1} of {} Mbit/s",
         ms(p50),
         ms(p95),
         megabits,
@@ -1034,6 +1039,7 @@ fn check_encoder(target: &Target, run: Run, log: &Log<Encoded>) -> Result<Encode
     enough_bits(bytes - filler, FRAMES, BITRATE, fps).map_err(|e| format!("{e}; {summary}"))?;
     Ok(Encoded {
         summary,
+        fps: frame_rate,
         megabits,
         first_bytes: got.first().map_or(0, |g| g.bytes),
         largest_later: got.iter().skip(1).map(|g| g.bytes).max().unwrap_or(0),

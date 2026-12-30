@@ -624,6 +624,13 @@ pub fn offered_codecs(wanted: Option<VideoCodec>, h265: bool) -> Vec<VideoCodec>
         .collect()
 }
 
+/// Half a second of video, as the number an encoder is given for its buffer size. Upstream gives
+/// hardware encoders bits, but Microsoft's page says bytes for H.264. AMD's encoders take it for
+/// bytes with both formats: with the number of bits they sent half as much again as they should.
+pub fn buffer_size(bitrate: u32) -> u32 {
+    (bitrate / 16).max(1)
+}
+
 /// What the user reads when no encoder is left. `reason` is the last failure.
 pub fn no_encoder_left(codec: VideoCodec, reason: &str) -> String {
     match codec {
@@ -1409,6 +1416,14 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn the_encoder_buffer_holds_half_a_second_in_bytes() {
+        // As on the first real PC, where 20,000,000 gave 59 Mbit/s and this 40.
+        assert_eq!(buffer_size(40_000_000), 2_500_000);
+        // Never none at all.
+        assert_eq!(buffer_size(1), 1);
     }
 
     #[test]
