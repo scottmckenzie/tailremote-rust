@@ -57,14 +57,32 @@ Encoders in the self-test, 240 frames at 100 fps, HDR on and off:
 | `str0m` spreads each frame out, which took 3.7 ms although the network had room for more | A near viewer on a clean network gets whole frames at once |
 | Both encoders sent 59 Mbit/s for a target of 40, because they take the buffer size for bytes | The buffer size is given in bytes, which gave 40 to 43 Mbit/s at the same delay |
 | The report did not say why a session had H.264 | Each session begins with a line that does |
-| Encoding is most of the delay, with the same settings as the original | The self-test compares faster settings. Which one to use is open until it has run |
+| Encoding is most of the delay, with the same settings as the original | The self-test compares faster settings |
 
-None of these changes has been measured on the PC yet. Even with no time for sending, H.264 stays
-above the mark, since its encoding alone took 16.7 ms at p95. H.265 was a little faster in the
-self-test, but has not been measured in a game.
+## Second run, with these changes
+
+The same PC on 2026-12-30 with the build of commit 7072885, HDR off, Chrome with H.265, wgc, a game
+for 10.9 minutes. Host delay in ms, as p50/p95/p99:
+
+| Run | Encode | Send | Total |
+|---|---|---|---|
+| Before: H.264, Firefox | 11.5/16.7/19.3 | 3.7/5.7/9.7 | 15.4/21.1/27.0 |
+| After: H.265, Chrome | 8.8/14.3/16.4 | 0.7/1.0/7.6 | 9.6/15.4/18.2 |
+
+- **Host delay** is better, but the mark of 10 ms at p95 is still missed. Encoding alone takes
+  14.3 ms at p95, against 10.0 ms in the self-test without a game. The format, the browser and the
+  sending changed together, so the two runs do not show the share of each in the encoding.
+- **Sending** took under 1 ms for most frames. About the first 620 frames, ten seconds, were still
+  spread out, and they make up the slow end of the figures. The report does not show why: the
+  viewer answered slowly or packets were lost. With Chrome on the same machine as the host neither
+  happens.
+- **Frame rate** was 60 fps, with five drops to 39 to 53 fps for 5 to 10 s. No more pictures than
+  usual were left out during them, so the screen itself seems to have changed less often.
+- **Bitrate** in the self-test: 43.5 Mbit/s with H.265 and 41.1 with H.264 for a target of 40.
+- **Faster encoder settings** make no difference on this card: p50 8.8, 8.7 and 8.7 ms with H.265
+  and 9.4 ms three times with H.264. The setting stays as it is.
 
 ## Not tested yet
 
-- A game run in Chrome with H.265
 - WireGuard from outside the home network
 - Everyday checks: reload, Wi-Fi off and on, a second device, an idle desktop
