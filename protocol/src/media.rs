@@ -55,6 +55,8 @@ pub struct VideoStats {
     pub at_once: usize,
     pub hardware: bool,
     pub capture: String,
+    /// How far ahead of other programs' the graphics work goes, in words. Empty: not known.
+    pub graphics_priority: String,
     pub codec: Option<VideoCodec>,
     pub frames_encoded: u64,
     pub frames_dropped: u64,

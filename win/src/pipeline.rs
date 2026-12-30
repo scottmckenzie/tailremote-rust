@@ -33,7 +33,8 @@ use crate::policy::{
 };
 use crate::stream::{self, Closing, Coder, Device, Machine, OpenError, Screen, Seen, Setup};
 use crate::sys::{
-    finish_within, left_behind, let_go_of_closed, raise_this_thread, removed_reason, wide,
+    finish_within, left_behind, let_go_of_closed, raise_graphics, raise_this_thread,
+    removed_reason, wide,
 };
 use protocol::media::{
     DisplayInfo, EncodedFrame, FrameSink, InputSink, Platform, StreamSettings, VideoCodec,
@@ -311,14 +312,15 @@ impl Machine for Pc {
         let display = display.ok_or_else(gone)?;
         let place = place(display.monitor).ok_or_else(gone)?;
         let device = create_device(&display.adapter).map_err(error)?;
+        let priority = raise_graphics(&device);
         // When this returns an error, everything that it made on the device is closed.
-        open_on(&display, place, &device, method, show_cursor).map_err(|(reason, capture)| {
-            OpenError {
+        open_on(&display, place, &device, priority, method, show_cursor).map_err(
+            |(reason, capture)| OpenError {
                 reason,
                 capture,
                 device: Some(device),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -327,6 +329,7 @@ fn open_on(
     display: &Display,
     place: (String, Rect),
     device: &ID3D11Device,
+    graphics_priority: String,
     method: Method,
     show_cursor: bool,
 ) -> Result<PcScreen, (String, bool)> {
@@ -350,6 +353,7 @@ fn open_on(
         place,
         size,
         refresh_rate: display.info.refresh_rate,
+        graphics_priority,
         #[cfg(test)]
         steps: tests::Steps::default(),
     })
@@ -380,6 +384,7 @@ struct PcScreen {
     place: (String, Rect),
     size: (u32, u32),
     refresh_rate: u32,
+    graphics_priority: String,
     #[cfg(test)]
     steps: tests::Steps,
 }
@@ -394,6 +399,10 @@ impl Screen for PcScreen {
 
     fn refresh_rate(&self) -> u32 {
         self.refresh_rate
+    }
+
+    fn graphics_priority(&self) -> String {
+        self.graphics_priority.clone()
     }
 
     fn next(&mut self, wait: Duration) -> Result<Seen, String> {
@@ -730,6 +739,11 @@ mod tests {
 
         let stats = stream.stats();
         assert_eq!(stats.capture, name);
+        // What Windows allows depends on the account, so any answer is right.
+        let priority = &stats.graphics_priority;
+        let known = ["high", "above normal", "normal"];
+        assert!(known.iter().any(|k| priority.starts_with(k)), "{priority}");
+        println!("graphics priority {priority}");
         assert_eq!(stats.codec, Some(VideoCodec::H264));
         assert!(!stats.backend.is_empty());
         // Without a hardware encoder there is a reason why, and that is not lost.

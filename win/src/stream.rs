@@ -95,6 +95,8 @@ pub trait Screen {
     /// What pictures have after `prepare`. Even numbers.
     fn size(&self) -> (u32, u32);
     fn refresh_rate(&self) -> u32;
+    /// How far ahead of other programs' the work on its graphics card goes, for the report.
+    fn graphics_priority(&self) -> String;
     /// The newest picture that was not returned yet, waiting at most `wait` for one.
     fn next(&mut self, wait: Duration) -> Result<Seen, String>;
     fn set_cursor(&mut self, show: bool);
@@ -448,7 +450,11 @@ impl<M: Machine> Film<M> {
             let left_before = self.machine.left_behind();
             let cut = match self.machine.open(method, self.wishes.show_cursor) {
                 Ok(mut screen) => {
-                    self.control.lock().stats.capture = method.as_str().into();
+                    {
+                        let stats = &mut self.control.lock().stats;
+                        stats.capture = method.as_str().into();
+                        stats.graphics_priority = screen.graphics_priority();
+                    }
                     let mut encoder = None;
                     self.blame = Blame::None;
                     let cut = self.film(&mut screen, &mut encoder);

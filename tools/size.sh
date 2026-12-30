@@ -26,7 +26,8 @@ limit=2097152
 # - ws2_32, iphlpapi: the web server's and WebRTC's sockets, and the addresses of this PC.
 # - bcrypt, bcryptprimitives, crypt32, ncrypt, rpcrt4: WebRTC's encryption with its certificate and
 #   the name of its key, and random numbers.
-allowed=' api-ms-win-core-synch-l1-2-0 api-ms-win-core-winrt-l1-1-0 api-ms-win-shcore-scaling-l1-1-1
+# - advapi32: the right to raise the priority of graphics work.
+allowed=' advapi32 api-ms-win-core-synch-l1-2-0 api-ms-win-core-winrt-l1-1-0 api-ms-win-shcore-scaling-l1-1-1
 bcrypt bcryptprimitives combase crypt32 d3d11 d3dcompiler_47 dxgi gdi32 iphlpapi kernel32 mfplat ncrypt
 ntdll ole32 oleaut32 rpcrt4 user32 winmm ws2_32 '
 

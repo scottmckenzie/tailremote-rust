@@ -100,6 +100,46 @@ pub fn should_encode(input_credits: u32, backlog: usize) -> bool {
     input_credits > 0 && backlog <= 1
 }
 
+/// How far ahead of other programs' the graphics work of this one can go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsClass {
+    High,
+    AboveNormal,
+}
+
+/// Asks Windows for the best class and, when it refuses, for the next. There is one above "high",
+/// "realtime", but some drivers are known to hang with it. `device` then asks that the device goes
+/// first within the class.
+///
+/// Gives the words for the report. The number of a refusal is Windows' own: without
+/// administrator rights it can refuse all of this, and the program works all the same.
+pub fn graphics_priority(
+    mut ask: impl FnMut(GraphicsClass) -> Result<(), u32>,
+    device: impl FnOnce() -> Result<(), u32>,
+) -> String {
+    let mut reached = "normal";
+    let mut refused = vec![];
+    for (class, name) in [
+        (GraphicsClass::High, "high"),
+        (GraphicsClass::AboveNormal, "above normal"),
+    ] {
+        match ask(class) {
+            Ok(()) => {
+                reached = name;
+                break;
+            }
+            Err(code) => refused.push(format!("{name} {code:#010X}")),
+        }
+    }
+    if let Err(code) = device() {
+        refused.push(format!("device {code:#010X}"));
+    }
+    match refused.is_empty() {
+        true => reached.into(),
+        false => format!("{reached} (refused: {})", refused.join(", ")),
+    }
+}
+
 /// Delay before resending an unchanged screen, growing the longer it stays still.
 pub fn still_interval(resends_since_change: u32) -> Duration {
     const MS: [u64; 6] = [35, 50, 70, 95, 120, 150];
@@ -1507,6 +1547,41 @@ mod tests {
         assert!(should_encode(1, 0));
         assert!(should_encode(1, 1));
         assert!(!should_encode(1, 2));
+    }
+
+    #[test]
+    fn graphics_work_goes_first_as_far_as_windows_allows() {
+        use GraphicsClass::{AboveNormal, High};
+        const NO: u32 = 0xC000_0061;
+        let ask = |allowed: &[GraphicsClass], device| {
+            let mut asked = vec![];
+            let words = graphics_priority(
+                |class| {
+                    asked.push(class);
+                    allowed.contains(&class).then_some(()).ok_or(NO)
+                },
+                || device,
+            );
+            (words, asked)
+        };
+        assert_eq!(
+            ask(&[High, AboveNormal], Ok(())),
+            ("high".into(), vec![High])
+        );
+        let both = vec![High, AboveNormal];
+        assert_eq!(
+            ask(&[AboveNormal], Ok(())),
+            (
+                "above normal (refused: high 0xC0000061)".into(),
+                both.clone()
+            )
+        );
+        let none = "normal (refused: high 0xC0000061, above normal 0xC0000061, device 0x80070005)";
+        assert_eq!(ask(&[], Err(0x8007_0005)), (none.into(), both));
+        assert_eq!(
+            ask(&[High], Err(0x8007_0005)).0,
+            "high (refused: device 0x80070005)"
+        );
     }
 
     #[test]

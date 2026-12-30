@@ -82,6 +82,13 @@ for 10.9 minutes. Host delay in ms, as p50/p95/p99:
 - **Faster encoder settings** make no difference on this card: p50 8.8, 8.7 and 8.7 ms with H.265
   and 9.4 ms three times with H.264. The setting stays as it is.
 
+What follows from this run, not measured on the PC yet:
+
+| Finding | Change |
+|---|---|
+| Encoding takes longer while a game uses the graphics card | The program asks Windows to put its graphics work first, and the report says what Windows allowed |
+| The report does not show why the first frames were spread out | It has the viewer's reply time and the lost packets |
+
 ## Not tested yet
 
 - WireGuard from outside the home network

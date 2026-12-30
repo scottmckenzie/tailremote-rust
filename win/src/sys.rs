@@ -5,13 +5,25 @@
 // a plain thread belongs to that apartment for as long as it exists. The reference is never given
 // back because a thread left behind by `finish_within` may still use COM objects.
 
-use crate::policy::without_paths;
+use crate::policy::{GraphicsClass, graphics_priority, without_paths};
 use std::cell::Cell;
 use std::sync::{Once, OnceLock, mpsc};
 use std::time::Duration;
-use windows::Win32::Foundation::{FreeLibrary, STATUS_CONTROL_C_EXIT};
+use windows::Wdk::Graphics::Direct3D::{
+    D3DKMT_SCHEDULINGPRIORITYCLASS, D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL,
+    D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH,
+};
+use windows::Win32::Foundation::{
+    FreeLibrary, HANDLE, NTSTATUS, STATUS_CONTROL_C_EXIT, STATUS_ENTRYPOINT_NOT_FOUND,
+};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
-use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIDevice,
+};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_INC_BASE_PRIORITY_NAME,
+    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+};
 use windows::Win32::System::Com::{
     APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, CoGetApartmentType, CoIncrementMTAUsage,
 };
@@ -20,16 +32,17 @@ use windows::Win32::System::Diagnostics::Debug::{
     FORMAT_MESSAGE_FROM_HMODULE, FORMAT_MESSAGE_IGNORE_INSERTS, FormatMessageW,
 };
 use windows::Win32::System::LibraryLoader::{
-    LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    LoadLibraryExW,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-    TerminateProcess,
+    GetCurrentProcess, GetCurrentThread, OpenProcessToken, SetThreadPriority,
+    THREAD_PRIORITY_ABOVE_NORMAL, TerminateProcess,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::core::{BOOL, Error, HRESULT, PWSTR, w};
+use windows::core::{BOOL, Error, HRESULT, Interface, Owned, PCWSTR, PWSTR, s, w};
 
 /// How long the end of the program waits until the mouse buttons are up.
 const LIFT_LIMIT: Duration = Duration::from_secs(1);
@@ -184,6 +197,72 @@ pub(crate) fn raise_this_thread() {
     // SAFETY: the pseudo handle of this thread is always valid. When it fails, the thread has its
     // normal priority, which only matters on a busy PC.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+}
+
+/// Lets the graphics card do the work of this program and this device before that of others, such
+/// as the game's that is being played. Capture, conversion and encoder are little work for it, but
+/// each waits for its turn. Gives the words for the report: Windows can refuse it.
+pub(crate) fn raise_graphics(device: &ID3D11Device) -> String {
+    /// The highest there is within a class.
+    const FIRST: i32 = 7;
+    static PRIVILEGE: Once = Once::new();
+    PRIVILEGE.call_once(|| {
+        // Without administrator rights there is none to turn on. Windows then says so below.
+        let _ = use_priority_privilege();
+    });
+    let ask = |class| {
+        let class = match class {
+            GraphicsClass::High => D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH,
+            GraphicsClass::AboveNormal => D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL,
+        };
+        let status = set_graphics_class(class);
+        status.ok().map_err(|_| status.0 as u32)
+    };
+    let first = || {
+        let device: IDXGIDevice = device.cast()?;
+        // SAFETY: a plain call on a live interface.
+        unsafe { device.SetGPUThreadPriority(FIRST) }
+    };
+    graphics_priority(ask, || first().map_err(|e| e.code().0 as u32))
+}
+
+/// Looked up, because Wine does not have it and could then not run the program.
+fn set_graphics_class(class: D3DKMT_SCHEDULINGPRIORITYCLASS) -> NTSTATUS {
+    type Set = unsafe extern "system" fn(HANDLE, D3DKMT_SCHEDULINGPRIORITYCLASS) -> NTSTATUS;
+    // SAFETY: constant names, and the program itself needs gdi32.dll, so it stays loaded.
+    let found = unsafe {
+        GetModuleHandleW(w!("gdi32.dll"))
+            .ok()
+            .and_then(|gdi32| GetProcAddress(gdi32, s!("D3DKMTSetProcessSchedulingPriorityClass")))
+    };
+    let Some(found) = found else {
+        return STATUS_ENTRYPOINT_NOT_FOUND;
+    };
+    // SAFETY: this is the function's type as Microsoft documents it.
+    let set: Set = unsafe { std::mem::transmute(found) };
+    // SAFETY: the pseudo handle of this process is always valid.
+    unsafe { set(GetCurrentProcess(), class) }
+}
+
+/// Turns on the right to raise priorities, which an administrator has but which is off at first.
+fn use_priority_privilege() -> windows::core::Result<()> {
+    let mut token = HANDLE::default();
+    let mut wanted = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Attributes: SE_PRIVILEGE_ENABLED,
+            ..Default::default()
+        }],
+    };
+    let right = &mut wanted.Privileges[0].Luid;
+    // SAFETY: the pointers are to live locals, and the count is that of the array. The token is
+    // closed once, by `Owned`.
+    unsafe {
+        LookupPrivilegeValueW(PCWSTR::null(), SE_INC_BASE_PRIORITY_NAME, right)?;
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token)?;
+        let token = Owned::new(token);
+        AdjustTokenPrivileges(*token, false, Some(&wanted), 0, None, None)
+    }
 }
 
 /// Windows strings in fixed arrays end at the first zero.

@@ -463,6 +463,7 @@ mod tests {
             at_once: 1,
             hardware: true,
             capture: "dxgi".into(),
+            graphics_priority: "high".into(),
             codec: Some(VideoCodec::H264),
             frames_encoded: 5_000_000_000,
             frames_dropped: 3,

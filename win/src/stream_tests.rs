@@ -388,6 +388,10 @@ impl Screen for FakeScreen {
         lock(&self.pc).refresh_rate
     }
 
+    fn graphics_priority(&self) -> String {
+        "as the test says".into()
+    }
+
     fn next(&mut self, wait: Duration) -> Result<Seen, String> {
         while lock(&self.pc).hangs {
             std::thread::sleep(Duration::from_millis(5));
@@ -819,6 +823,7 @@ fn a_stream_starts_with_a_keyframe_and_stops_when_dropped() {
     assert_eq!((s.width, s.height), (1280, 720));
     assert_eq!((s.fps, s.target_bitrate), (100, 5_000_000));
     assert!(s.at_once >= 1 && s.error.is_empty(), "{}", s.error);
+    assert_eq!(s.graphics_priority, "as the test says");
     assert!(s.frames_encoded >= 20 && s.encode_seconds >= 0.0);
     // None on a machine that has the time.
     assert!(s.frames_dropped < s.frames_encoded);

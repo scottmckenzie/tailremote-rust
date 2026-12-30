@@ -59,9 +59,13 @@ pub fn summary(stats: &VideoStats, delay: &DelayReport, elapsed: Duration) -> St
         1 => ", 1 picture at a time".into(),
         n => format!(", {n} pictures at a time"),
     };
+    let priority = match stats.graphics_priority.as_str() {
+        "" => String::new(),
+        words => format!(", graphics priority {words}"),
+    };
     format!(
         "{fps:.1} fps, dropped {}, encode {}, send {}, total {} (p50/p95/p99), \
-         estimate {:.1} Mbps, codec {}, encoder {}{at_once}, capture {}",
+         estimate {:.1} Mbps, codec {}, encoder {}{at_once}, capture {}{priority}",
         stats.frames_dropped,
         triple(&delay.encode),
         triple(&delay.send),
@@ -362,6 +366,16 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn summary_says_what_windows_allowed_the_graphics_work() {
+        let stats = VideoStats {
+            graphics_priority: "high".into(),
+            ..Default::default()
+        };
+        let s = summary(&stats, &DelayReport::default(), Duration::ZERO);
+        assert!(s.ends_with(", capture -, graphics priority high"), "{s}");
     }
 
     fn with_network(network: NetworkReport) -> SessionReport {

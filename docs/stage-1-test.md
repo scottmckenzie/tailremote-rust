@@ -174,7 +174,7 @@ The report is also in selftest-report.txt beside the program.
    this one:
 
    ```text
-   12.0s session 1a2b...: 5.0 s so far, 400 frames, 80.0 fps, dropped 0, encode 2.0/3.0/4.0 ms, send 0.2/0.3/0.5 ms, total 2.2/3.3/4.5 ms (p50/p95/p99), estimate 90.0 Mbps, codec H265, encoder <name>, 1 picture at a time, capture wgc | last interval: 400 frames, 80.0 fps
+   12.0s session 1a2b...: 5.0 s so far, 400 frames, 80.0 fps, dropped 0, encode 2.0/3.0/4.0 ms, send 0.2/0.3/0.5 ms, total 2.2/3.3/4.5 ms (p50/p95/p99), estimate 90.0 Mbps, codec H265, encoder <name>, 1 picture at a time, capture wgc, graphics priority high | last interval: 400 frames, 80.0 fps, reply 2.5 ms (fastest 1.9), loss 0.0 %
    ```
 
    (The numbers here are made up.) Check `encoder`:
@@ -186,6 +186,13 @@ The report is also in selftest-report.txt beside the program.
 
    After the name stands how many pictures the encoder may have at the same time: 1 or 2, rarely more.
    All of that is fine: the program tries out what is faster.
+
+   `graphics priority` says whether Windows lets the program's graphics work go before the game's.
+   `high` is what we want. With `refused` behind it, Windows allowed less; step 5.2 says what to do.
+
+   `reply` is how long the viewer took to answer, and `loss` how much got lost on the way in the worst
+   of the last seconds. Frames leave all at once if the fastest reply is under 15 ms and the loss
+   stays under 2 %; otherwise they are spread out, and `send` is higher.
 
    A low `fps` while nothing moves on the screen is normal.
 
@@ -246,6 +253,18 @@ The pass marks, for orientation: in the running lines, the `fps` after `last int
 expected fps (step 1) while the game moves, and the middle number of `total` is 10 ms or less. Report
 it either way, with the game's frame counter (or your graphics card's overlay): the program cannot
 send more frames than the game makes.
+
+**If the lines say `graphics priority ... (refused: ...)`**, do the run once more from a PowerShell
+window that you open **as administrator**, in the same scene:
+
+```powershell
+cd C:\tailremote-test
+.\tailremote.exe --capture wgc
+```
+
+Do this for the test only. Whoever has the link can then also control windows that need administrator
+rights. Compare `encode` and `total` of the two `ended` lines, and the game's own frame counter: the
+game may lose a few frames per second.
 
 ### 5.3 Click delay, new program against the original
 
@@ -365,7 +384,7 @@ Then close the tab, wait for the `ended` line and stop the program with Ctrl+C.
 | File | Where | What it says about your PC and network |
 |---|---|---|
 | `selftest-report.txt` | `C:\tailremote-test` | Windows version; each display's size, refresh rate and HDR setting; graphics card and driver version; encoder names and timings, also with faster settings. Nothing from your screen |
-| `tailremote-report.txt` | `C:\tailremote-test` | Program version, port and options; per connection a random number, frame counts, delays, estimated network speed, the video formats of browser and PC, encoder, capture method and failure reasons. No addresses and no link |
+| `tailremote-report.txt` | `C:\tailremote-test` | Program version, port and options; per connection a random number, frame counts, delays, estimated network speed, the video formats of browser and PC, encoder, capture method, graphics priority, how fast the viewer answered, lost packets and failure reasons. No addresses and no link |
 | `click-delay.txt` | On the viewer, made by you | Click delays in milliseconds and counts, plus what you wrote yourself |
 
 Read them before you send them. Do **not** send screenshots or copies of the program's window: it

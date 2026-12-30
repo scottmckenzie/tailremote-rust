@@ -18,7 +18,7 @@ use crate::policy::{
     BARS, EncoderKind, Encoding, Method, Output, Pattern, Works, bt709, check_outputs,
     closing_line, enough_bits, filler, percentile, without_paths,
 };
-use crate::sys::{failed, left_behind, let_go_of_closed, removed_reason};
+use crate::sys::{failed, left_behind, let_go_of_closed, raise_graphics, removed_reason};
 use protocol::media::{VideoCodec, has_parameter_sets};
 use std::fmt;
 use std::io::Write;
@@ -378,6 +378,8 @@ fn close<T>(log: &Log<T>, what: &str, value: impl Sized) {
 fn open(method: Method, id: &str, log: &Log<String>) -> Result<Opened, String> {
     let display = find(id)?;
     let device = log.device(|| create_device(&display.adapter))?;
+    // As the program does it. What came of it is said by `check_conversion`.
+    raise_graphics(&device);
     Ok(match method {
         Method::Wgc => {
             let wgc = Wgc::open(&display, &device, false)?;
@@ -750,6 +752,7 @@ fn check_conversion(target: &Target, log: &Log<String>) -> Result<String, String
     let (width, height) = (target.width, target.height);
     let adapter = find(&target.id)?.adapter;
     let device = log.device(|| create_device(&adapter))?;
+    log.line(format!("graphics priority: {}", raise_graphics(&device)));
     // Said here, where a device is made anyway: a driver that hangs costs this check only.
     if !has_video_support(&device) {
         log.line(format!(
@@ -872,6 +875,7 @@ fn check_encoder(target: &Target, run: Run, log: &Log<Encoded>) -> Result<Encode
     } = run;
     let adapter = find(&target.id)?.adapter;
     let device = log.device(|| create_device(&adapter))?;
+    raise_graphics(&device);
     let picture = Picture::new(&device, width, height)?;
     let mut converter = Converter::new(&device, width, height)?;
 
