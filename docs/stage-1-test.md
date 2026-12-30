@@ -161,6 +161,15 @@ The report is also in selftest-report.txt beside the program.
    `http://<address>:7445/` again without the code, while the program runs. After a restart of the
    program, or of the browser, restart the program and use the new link.
 
+   The program window then says once how the video format was chosen:
+
+   ```text
+   3.0s session 1a2b...: the page asked for H265, the browser plays H265 and H264, this PC offers H265 and H264
+   ```
+
+   Without `H265` in all three places the video is H.264. Firefox cannot play H.265 here, so use
+   Chrome or Edge.
+
 3. Move a window on the PC for a few seconds. Every 5 seconds the program window shows a line like
    this one:
 
@@ -355,8 +364,8 @@ Then close the tab, wait for the `ended` line and stop the program with Ctrl+C.
 
 | File | Where | What it says about your PC and network |
 |---|---|---|
-| `selftest-report.txt` | `C:\tailremote-test` | Windows version; each display's size, refresh rate and HDR setting; graphics card and driver version; encoder names and timings. Nothing from your screen |
-| `tailremote-report.txt` | `C:\tailremote-test` | Program version, port and options; per connection a random number, frame counts, delays, estimated network speed, video format, encoder, capture method and failure reasons. No addresses and no link |
+| `selftest-report.txt` | `C:\tailremote-test` | Windows version; each display's size, refresh rate and HDR setting; graphics card and driver version; encoder names and timings, also with faster settings. Nothing from your screen |
+| `tailremote-report.txt` | `C:\tailremote-test` | Program version, port and options; per connection a random number, frame counts, delays, estimated network speed, the video formats of browser and PC, encoder, capture method and failure reasons. No addresses and no link |
 | `click-delay.txt` | On the viewer, made by you | Click delays in milliseconds and counts, plus what you wrote yourself |
 
 Read them before you send them. Do **not** send screenshots or copies of the program's window: it
