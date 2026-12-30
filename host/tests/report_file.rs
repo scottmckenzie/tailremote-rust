@@ -209,6 +209,19 @@ fn a_real_session_writes_interim_and_final_lines(console: Console, number: u32) 
     println!("{}", lines.join("\n"));
     assert!(lines[0].contains("# tailremote "), "{}", lines[0]);
     assert!(
+        lines[1].ends_with(
+            "This PC cannot encode H.265, so viewers get H.264: the test video is H.264"
+        ),
+        "{}",
+        lines[1]
+    );
+    let formats = "the page asked for no format, the browser plays H264, this PC offers H264";
+    assert!(
+        lines[2].ends_with(&format!("session {id}: {formats}")),
+        "{}",
+        lines[2]
+    );
+    assert!(
         lines.iter().all(|l| !l.contains(&token)),
         "the token is in the report file"
     );

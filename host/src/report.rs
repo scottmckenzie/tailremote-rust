@@ -1,7 +1,7 @@
 //! The one-line summaries, on the console and in the report file.
 use crate::console;
 use net::{DelayReport, Percentiles, SessionReport};
-use protocol::media::VideoStats;
+use protocol::media::{VideoCodec, VideoStats};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -70,6 +70,22 @@ pub fn summary(stats: &VideoStats, delay: &DelayReport, elapsed: Duration) -> St
         stats.codec.map_or("-", |c| c.as_str()),
         name(&stats.backend),
         name(&stats.capture),
+    )
+}
+
+/// Why the session has the video format that it has.
+pub fn formats_line(r: &SessionReport) -> String {
+    let f = &r.formats;
+    let names = |codecs: &[VideoCodec]| {
+        let names: Vec<_> = codecs.iter().map(|c| c.as_str()).collect();
+        names.join(" and ")
+    };
+    format!(
+        "session {}: the page asked for {}, the browser plays {}, this PC offers {}",
+        r.id,
+        f.asked.map_or("no format", |c| c.as_str()),
+        names(&f.viewer),
+        names(&f.host),
     )
 }
 
@@ -213,7 +229,6 @@ fn warn(what: &str, e: &std::io::Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::media::VideoCodec;
 
     fn mark(id: &str, frames: u64, secs: u64) -> Mark {
         Mark {

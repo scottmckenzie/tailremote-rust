@@ -24,6 +24,19 @@ pub struct SessionReport {
     pub elapsed: Duration,
     pub video: VideoStats,
     pub delay: DelayReport,
+    pub formats: Formats,
+}
+
+/// What decided the video format of a session.
+#[derive(Clone, Debug, Default)]
+pub struct Formats {
+    /// By the page. It asks for none when it does not care, and for H.265 only where the browser
+    /// says that it plays it well.
+    pub asked: Option<VideoCodec>,
+    /// What the viewer can play.
+    pub viewer: Vec<VideoCodec>,
+    /// What this PC can encode.
+    pub host: Vec<VideoCodec>,
 }
 
 pub struct Router {
@@ -39,8 +52,10 @@ struct State {
     ended: VecDeque<SessionReport>,
 }
 
+#[derive(Clone)]
 struct Live {
     handle: Arc<SessionHandle>,
+    formats: Formats,
     /// What `/stream` last set, for the statistics.
     max_bitrate: u32,
 }
@@ -70,7 +85,8 @@ fn done() -> Response {
     Response::json(200, "{}".into())
 }
 
-fn report(h: &SessionHandle) -> SessionReport {
+fn report(live: &Live) -> SessionReport {
+    let h = &live.handle;
     // `alive` first: a session that has ended no longer changes the rest.
     let alive = h.alive();
     SessionReport {
@@ -79,6 +95,7 @@ fn report(h: &SessionHandle) -> SessionReport {
         elapsed: h.video_elapsed(),
         video: h.video_stats(),
         delay: h.delay(),
+        formats: live.formats.clone(),
     }
 }
 
@@ -99,10 +116,10 @@ impl Router {
         let (mut out, current) = {
             let mut state = lock(&self.state);
             let ended: Vec<_> = state.ended.drain(..).collect();
-            (ended, state.current.as_ref().map(|l| l.handle.clone()))
+            (ended, state.current.clone())
         };
-        if let Some(handle) = current {
-            let r = report(&handle);
+        if let Some(live) = current {
+            let r = report(&live);
             if r.alive {
                 out.push(r);
             } else {
@@ -210,23 +227,29 @@ impl Router {
             Err(e) => return json_error(400, &e),
         };
         let new = Live {
+            formats: Formats {
+                asked: offer.codec.or(offer.preferred),
+                viewer: handle.viewer_codecs().to_vec(),
+                host,
+            },
             handle: Arc::new(handle),
             max_bitrate: offer.max_bitrate,
         };
         // Of two offers at once, each takes the other's session out, so one is left.
         let old = lock(&self.state).current.replace(new);
         if let Some(old) = old {
-            self.retire(&old.handle, &offer.client_id);
+            self.retire(&old, &offer.client_id);
         }
         Response::json(200, json!({ "sessionID": id, "sdp": answer }).to_string())
     }
 
     /// Closes the session another viewer is replacing and files its report.
-    fn retire(&self, old: &SessionHandle, new_client: &str) {
-        if old.alive() {
+    fn retire(&self, old: &Live, new_client: &str) {
+        let handle = &old.handle;
+        if handle.alive() {
             // The same viewer reconnecting needs no goodbye; another one does.
-            let same = !new_client.is_empty() && old.client_id() == new_client;
-            old.close((!same).then_some("session-replaced"));
+            let same = !new_client.is_empty() && handle.client_id() == new_client;
+            handle.close((!same).then_some("session-replaced"));
         }
         self.keep(report(old));
     }
@@ -285,7 +308,7 @@ impl Router {
             return session_closed();
         };
         live.handle.close(None);
-        self.keep(report(&live.handle));
+        self.keep(report(&live));
         done()
     }
 }

@@ -12,7 +12,7 @@ pub use session::fatal_recv_error;
 
 use latency::Delays;
 use protocol::api::StreamUpdate;
-use protocol::media::{Platform, StreamSettings, VideoStats, VideoStream};
+use protocol::media::{Platform, StreamSettings, VideoCodec, VideoStats, VideoStream};
 use rtp::PayloadTypes;
 use session::{Link, Message, Session};
 use std::net::IpAddr;
@@ -83,6 +83,7 @@ pub fn start(
     let handle = SessionHandle {
         id: c.id,
         client_id: c.client_id,
+        viewer_codecs: payload_types.codecs(),
         post: link.post(),
         shared: shared.clone(),
     };
@@ -146,6 +147,7 @@ fn playable(mut s: StreamSettings, viewer: &PayloadTypes) -> Result<StreamSettin
 pub struct SessionHandle {
     id: String,
     client_id: String,
+    viewer_codecs: Vec<VideoCodec>,
     post: session::Post,
     shared: Arc<Shared>,
 }
@@ -157,6 +159,11 @@ impl SessionHandle {
 
     pub fn client_id(&self) -> &str {
         &self.client_id
+    }
+
+    /// The formats the viewer can play, best first.
+    pub fn viewer_codecs(&self) -> &[VideoCodec] {
+        &self.viewer_codecs
     }
 
     pub fn alive(&self) -> bool {

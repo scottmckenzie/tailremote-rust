@@ -73,6 +73,12 @@ impl PayloadTypes {
         }
     }
 
+    pub(super) fn codecs(&self) -> Vec<VideoCodec> {
+        let mut codecs = vec![VideoCodec::H265, VideoCodec::H264];
+        codecs.retain(|&c| self.get(c).is_some());
+        codecs
+    }
+
     pub(super) fn numbers(&self) -> Vec<u8> {
         [self.h264, self.h265]
             .into_iter()

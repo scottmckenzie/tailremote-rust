@@ -199,13 +199,12 @@ fn stream(port: u16, capture: CaptureChoice, codec: Option<VideoCodec>) -> ExitC
             ));
             exit(1);
         }
-        (Some(reason), None) => {
-            console::say(format!(
-                "This PC cannot encode H.265, so viewers get H.264: {reason}"
-            ));
-        }
+        // `serve_and_report` says it.
+        (Some(_), None) => {}
     }
-    let _ = serve_and_report(Arc::new(platform), port, capture, codec);
+    // The report file must not tell where the user's folders are.
+    let no_h265 = platform.no_h265().map(win::policy::without_paths);
+    let _ = serve_and_report(Arc::new(platform), port, capture, codec, no_h265);
     // It only returns when something went wrong. A stream may have left a thread behind.
     exit(1)
 }
@@ -215,14 +214,17 @@ fn stream(port: u16, capture: CaptureChoice, codec: Option<VideoCodec>) -> ExitC
     static VIDEO: &[u8] = include_bytes!("../../net/testdata/fake.h264");
     let platform = Arc::new(net::FakePlatform::new(VIDEO, 60));
     console::say("Not Windows: playing a test video instead of the screen.");
-    serve_and_report(platform, port, capture, codec)
+    let no_h265 = Some("the test video is H.264".into());
+    serve_and_report(platform, port, capture, codec, no_h265)
 }
 
+/// `no_h265`: why H.265 is not offered although it was not ruled out.
 fn serve_and_report(
     platform: Arc<dyn protocol::media::Platform>,
     port: u16,
     capture: CaptureChoice,
     codec: Option<VideoCodec>,
+    no_h265: Option<String>,
 ) -> ExitCode {
     let started = Instant::now();
     if !net::can_make_certificate() {
@@ -288,6 +290,11 @@ fn serve_and_report(
         format!("{capture:?}").to_lowercase(),
         codec.map_or("auto".into(), |c| c.as_str().to_lowercase()),
     ));
+    if let Some(reason) = no_h265 {
+        emit(&format!(
+            "This PC cannot encode H.265, so viewers get H.264: {reason}"
+        ));
+    }
     let mut watcher = Watcher::new(started.elapsed());
     loop {
         std::thread::sleep(POLL);

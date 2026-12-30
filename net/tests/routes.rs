@@ -381,6 +381,32 @@ fn bad_offers_are_400_and_leave_the_session_running() {
     assert!(reports[0].alive);
 }
 
+/// Why a viewer gets H.264 when the PC has H.265 is otherwise hard to tell.
+#[test]
+fn a_report_says_how_the_format_was_chosen() {
+    let rig = rig();
+    let cookie = rig.login();
+    let (_viewer, sdp) = Viewer::new(&[VideoCodec::H265, VideoCodec::H264]);
+    for (key, asked) in [
+        ("codec", Some(VideoCodec::H265)),
+        ("preferredCodec", Some(VideoCodec::H265)),
+        ("other", None),
+    ] {
+        let mut body = Rig::offer_body(&sdp, "c1");
+        body[key] = "H265".into();
+        assert_eq!(rig.call("POST", "/api/offer", &cookie, body).status, 200);
+        let reports = rig.router.reports();
+        let formats = &reports.last().unwrap().formats;
+        assert_eq!(formats.asked, asked, "{key}");
+        assert_eq!(formats.viewer, [VideoCodec::H265, VideoCodec::H264]);
+        assert_eq!(formats.host, [VideoCodec::H264]);
+    }
+    // A viewer that has only one.
+    let (_viewer, _id, _) = rig.connect(&cookie, "c1");
+    let reports = rig.router.reports();
+    assert_eq!(reports.last().unwrap().formats.viewer, [VideoCodec::H264]);
+}
+
 #[test]
 fn offer_uses_connection_address() {
     let rig = rig();
