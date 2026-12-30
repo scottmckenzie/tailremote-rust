@@ -1,5 +1,6 @@
 //! WebRTC sessions: one viewer, one UDP socket and one thread each.
 mod bitrate;
+mod burst;
 mod latency;
 mod rtp;
 mod session;
@@ -63,6 +64,8 @@ pub fn start(
         .enable_bwe(Some(Bitrate::bps(FIRST_ESTIMATE_BPS)))
         .set_bwe_smoothing(false)
         .set_send_buffer_video(4000)
+        // For `Burst`.
+        .set_stats_interval(Some(Duration::from_secs(1)))
         .build(Instant::now());
     // Before the offer is accepted, so that the answer contains it.
     let candidate = Candidate::host(link.address(), "udp").map_err(|e| e.to_string())?;

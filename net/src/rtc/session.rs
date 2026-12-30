@@ -1,5 +1,6 @@
 //! The session thread. It owns the socket and all of the WebRTC state.
 use super::bitrate::{encoder_bitrate, worth_changing};
+use super::burst::Burst;
 use super::rtp::{PayloadTypes, RtpClock, last_packet_timestamp};
 use super::{CLOSE_WAIT, FIRST_ESTIMATE_BPS, Shared, lock};
 use mio::net::UdpSocket;
@@ -234,6 +235,7 @@ fn end_after(rtc: &mut Rtc, error: RtcError) -> End {
 /// A frame `str0m` has, whose last packet has not left yet.
 struct InFlight {
     timestamp: u32,
+    size: usize,
     captured_at: Instant,
     encoded_at: Instant,
     _ticket: Ticket,
@@ -272,6 +274,7 @@ pub(super) struct Session {
     clock: RtpClock,
     frames: VecDeque<(EncodedFrame, Ticket)>,
     in_flight: VecDeque<InFlight>,
+    burst: Burst,
 
     platform: Arc<dyn Platform>,
     /// Present until the viewer connects and the video starts.
@@ -315,6 +318,7 @@ impl Session {
             clock: RtpClock::new(now),
             frames: VecDeque::new(),
             in_flight: VecDeque::new(),
+            burst: Burst::default(),
             platform: p.platform,
             settings: Some(p.settings),
             input: Some(p.input),
@@ -518,9 +522,11 @@ impl Session {
                 End::Failed(format!("The viewer cannot play {}", frame.codec.as_str()))
             })?;
             let timestamp = self.clock.stamp(frame.captured_at);
+            self.choose_pace(frame.data.len());
             let writer = self.rtc.writer(self.mid).ok_or(End::Normal)?;
             self.in_flight.push_back(InFlight {
                 timestamp: timestamp as u32,
+                size: frame.data.len(),
                 captured_at: frame.captured_at,
                 encoded_at: frame.encoded_at,
                 _ticket: ticket,
@@ -538,6 +544,17 @@ impl Session {
             self.tick()?;
         }
         Ok(())
+    }
+
+    /// Decides whether a frame of `size` bytes leaves all at once.
+    fn choose_pace(&mut self, size: usize) {
+        let waiting = size + self.in_flight.iter().map(|f| f.size).sum::<usize>();
+        let at_once =
+            self.burst
+                .allowed(self.estimate_bps, self.max_bitrate, waiting, Instant::now());
+        if let Some(stream) = self.rtc.direct_api().stream_tx_by_mid(self.mid, None) {
+            stream.set_unpaced(at_once);
+        }
     }
 
     fn transmit(&mut self, packet: Transmit) -> Result<(), End> {
@@ -656,6 +673,13 @@ impl Session {
                 self.estimate_bps = estimate.as_u64();
                 lock(&self.shared.delays).estimate_bps = self.estimate_bps;
                 self.adjust_bitrate(false);
+            }
+            Event::PeerStats(s) => {
+                // Not `s.rtt`, which includes the time the viewer collects packets for a report.
+                let pair = s.selected_candidate_pair;
+                let answer = pair.and_then(|p| p.current_round_trip_time);
+                self.burst
+                    .measured(answer, s.egress_loss_fraction, Instant::now());
             }
             Event::KeyframeRequest(_) => self.shared.with_video(|v| v.request_keyframe()),
             Event::ChannelOpen(id, label) if label == "input" => self.text_channel = Some(id),

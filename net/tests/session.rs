@@ -880,6 +880,47 @@ fn a_huge_frame_arrives_whole() {
     assert!(viewer.run_until(PATIENCE, |_| sink.backlog() == 0));
 }
 
+/// Hands over a frame of `len` bytes. Returns how long it took to leave, and how long `str0m`
+/// needs at least when it spreads one out: 63,000 bytes at once, the rest at 1.1 times its
+/// estimate.
+fn time_to_leave(session: &SessionHandle, sink: &Arc<dyn FrameSink>, len: usize) -> [Duration; 2] {
+    let before = session.delay().estimate_bps;
+    let start = Instant::now();
+    sink.frame(frame(VideoCodec::H264, picture(len), start));
+    assert!(wait_for(|| sink.backlog() == 0));
+    let taken = start.elapsed();
+    let estimate = before.max(session.delay().estimate_bps) as f64;
+    let spread = (len - 63_000) as f64 * 8.0 / (1.1 * estimate);
+    [taken, Duration::from_secs_f64(spread)]
+}
+
+#[test]
+fn a_frame_leaves_at_once_on_a_fast_network() {
+    let manual = Arc::new(Manual::default());
+    let mut c = config();
+    // Far below the first estimate, so that the network always has room for it.
+    c.max_bitrate = 4_000_000;
+    let (session, mut viewer) = connect_with(c, manual.clone());
+    let ready = viewer.run_until(PATIENCE, |v| v.open.len() == 2 && manual.sink().is_some());
+    assert!(ready, "not connected");
+    let sink = manual.sink().unwrap();
+    // The session first has to see that the viewer is near, and a busy machine can hold up any
+    // single frame.
+    let end = Instant::now() + PATIENCE;
+    loop {
+        viewer.run_for(100 * MS);
+        let [taken, spread] = time_to_leave(&session, &sink, 200_000);
+        if taken < spread / 4 {
+            break;
+        }
+        assert!(Instant::now() < end, "still {taken:?} of {spread:?}");
+    }
+    // But one that could be too much for a switch does not.
+    viewer.run_for(100 * MS);
+    let [taken, spread] = time_to_leave(&session, &sink, 400_000);
+    assert!(taken > spread / 2, "{taken:?} of {spread:?}");
+}
+
 /// Otherwise the encoder would go on while old packets queue up.
 #[test]
 fn a_frame_stays_in_the_backlog_until_its_last_packet_has_left() {
