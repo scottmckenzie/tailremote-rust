@@ -880,26 +880,33 @@ fn a_huge_frame_arrives_whole() {
     assert!(viewer.run_until(PATIENCE, |_| sink.backlog() == 0));
 }
 
-/// Hands over a frame of `len` bytes. Returns how long it took to leave, and how long `str0m`
-/// needs at least when it spreads one out: 63,000 bytes at once, the rest at 1.1 times its
-/// estimate.
-fn time_to_leave(session: &SessionHandle, sink: &Arc<dyn FrameSink>, len: usize) -> [Duration; 2] {
+/// Hands over a frame of `len` bytes. Returns how long it took to leave, and how long it takes at
+/// least when `str0m` spreads it out: 63,000 bytes at once, the rest at 1.1 times its estimate.
+/// The viewer goes on reading, or the estimate would fall.
+fn time_to_leave(
+    session: &SessionHandle,
+    viewer: &mut Viewer,
+    sink: &Arc<dyn FrameSink>,
+    len: usize,
+) -> [Duration; 2] {
     let before = session.delay().estimate_bps;
     let start = Instant::now();
     sink.frame(frame(VideoCodec::H264, picture(len), start));
-    assert!(wait_for(|| sink.backlog() == 0));
+    assert!(viewer.run_until(PATIENCE, |_| sink.backlog() == 0));
     let taken = start.elapsed();
     let estimate = before.max(session.delay().estimate_bps) as f64;
     let spread = (len - 63_000) as f64 * 8.0 / (1.1 * estimate);
-    [taken, Duration::from_secs_f64(spread)]
+    // `str0m` lets nothing wait for more than 2 s.
+    [taken, Duration::from_secs_f64(spread.min(1.0))]
 }
 
 #[test]
 fn a_frame_leaves_at_once_on_a_fast_network() {
     let manual = Arc::new(Manual::default());
     let mut c = config();
-    // Far below the first estimate, so that the network always has room for it.
-    c.max_bitrate = 4_000_000;
+    // The least an encoder ever gets. So the network has room for it by any estimate, which on a
+    // busy machine can fall to almost nothing.
+    c.max_bitrate = 300_000;
     let (session, mut viewer) = connect_with(c, manual.clone());
     let ready = viewer.run_until(PATIENCE, |v| v.open.len() == 2 && manual.sink().is_some());
     assert!(ready, "not connected");
@@ -909,7 +916,7 @@ fn a_frame_leaves_at_once_on_a_fast_network() {
     let end = Instant::now() + PATIENCE;
     loop {
         viewer.run_for(100 * MS);
-        let [taken, spread] = time_to_leave(&session, &sink, 200_000);
+        let [taken, spread] = time_to_leave(&session, &mut viewer, &sink, 200_000);
         if taken < spread / 4 {
             break;
         }
@@ -917,7 +924,7 @@ fn a_frame_leaves_at_once_on_a_fast_network() {
     }
     // But one that could be too much for a switch does not.
     viewer.run_for(100 * MS);
-    let [taken, spread] = time_to_leave(&session, &sink, 400_000);
+    let [taken, spread] = time_to_leave(&session, &mut viewer, &sink, 400_000);
     assert!(taken > spread / 2, "{taken:?} of {spread:?}");
 }
 
