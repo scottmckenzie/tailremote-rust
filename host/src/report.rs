@@ -93,14 +93,24 @@ pub fn formats_line(r: &SessionReport) -> String {
 /// The first figures are the whole session, so the file keeps them if the
 /// program is stopped without a final line.
 pub fn interim_line(id: &str, r: &SessionReport, last: &Recent) -> String {
-    format!(
+    let mut line = format!(
         "session {id}: {:.1} s so far, {} frames, {} | last interval: {} frames, {:.1} fps",
         r.elapsed.as_secs_f64(),
         r.video.frames_encoded,
         summary(&r.video, &r.delay, r.elapsed),
         last.frames,
         last.fps,
-    )
+    );
+    let n = &r.delay.network;
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    if let (Some(reply), Some(fastest)) = (n.reply, n.fastest) {
+        let (reply, fastest) = (ms(reply), ms(fastest));
+        line.push_str(&format!(", reply {reply:.1} ms (fastest {fastest:.1})"));
+    }
+    if let Some(loss) = n.loss {
+        line.push_str(&format!(", loss {:.1} %", loss * 100.0));
+    }
+    line
 }
 
 pub fn final_line(r: &SessionReport) -> String {
@@ -111,6 +121,14 @@ pub fn final_line(r: &SessionReport) -> String {
         r.video.frames_encoded,
         summary(&r.video, &r.delay, r.elapsed)
     );
+    let n = &r.delay.network;
+    if n.replies.count > 0 {
+        line.push_str(&format!(", reply {} (p50/p95/p99)", triple(&n.replies)));
+    }
+    if let Some(loss) = n.most_loss {
+        let loss = loss * 100.0;
+        line.push_str(&format!(", loss {loss:.1} % in the worst second"));
+    }
     if !r.video.error.is_empty() {
         line.push_str(&format!(", last problem: {}", r.video.error));
     }
@@ -229,6 +247,7 @@ fn warn(what: &str, e: &std::io::Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use net::NetworkReport;
 
     fn mark(id: &str, frames: u64, secs: u64) -> Mark {
         Mark {
@@ -326,6 +345,7 @@ mod tests {
             send: pct(2.5),
             total: pct(4.0),
             estimate_bps: 12_340_000,
+            ..Default::default()
         };
         for (at_once, words) in [
             (0, ""),
@@ -342,6 +362,60 @@ mod tests {
                 )
             );
         }
+    }
+
+    fn with_network(network: NetworkReport) -> SessionReport {
+        SessionReport {
+            id: "a".into(),
+            alive: true,
+            elapsed: Duration::from_secs(5),
+            video: VideoStats::default(),
+            delay: DelayReport {
+                network,
+                ..Default::default()
+            },
+            formats: Default::default(),
+        }
+    }
+
+    #[test]
+    fn interim_line_ends_with_the_network_of_the_last_seconds() {
+        let last = Recent {
+            frames: 300,
+            fps: 60.0,
+        };
+        let mut n = NetworkReport {
+            reply: Some(Duration::from_micros(22_440)),
+            fastest: Some(Duration::from_micros(18_100)),
+            loss: Some(0.0123),
+            ..Default::default()
+        };
+        let l = interim_line("a", &with_network(n), &last);
+        let end = "| last interval: 300 frames, 60.0 fps, reply 22.4 ms (fastest 18.1), loss 1.2 %";
+        assert!(l.ends_with(end), "{l}");
+        // Before the first answer there is only what is known.
+        (n.reply, n.fastest) = (None, None);
+        let l = interim_line("a", &with_network(n), &last);
+        assert!(l.ends_with(" 60.0 fps, loss 1.2 %"), "{l}");
+        n.loss = None;
+        let l = interim_line("a", &with_network(n), &last);
+        assert!(l.ends_with(" 60.0 fps"), "{l}");
+    }
+
+    #[test]
+    fn final_line_has_the_network_of_the_whole_session() {
+        let mut r = with_network(NetworkReport {
+            replies: pct(2.0),
+            most_loss: Some(0.031),
+            ..Default::default()
+        });
+        r.video.error = "boom".into();
+        let l = final_line(&r);
+        let end = ", reply 2.0/4.0/6.0 ms (p50/p95/p99), loss 3.1 % in the worst second, last problem: boom";
+        assert!(l.ends_with(end), "{l}");
+        r.delay.network = NetworkReport::default();
+        let l = final_line(&r);
+        assert!(!l.contains("reply") && !l.contains("loss"), "{l}");
     }
 
     #[test]

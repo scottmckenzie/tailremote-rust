@@ -928,6 +928,25 @@ fn a_frame_leaves_at_once_on_a_fast_network() {
     assert!(taken > spread / 2, "{taken:?} of {spread:?}");
 }
 
+/// They explain why frames leave at once or not.
+#[test]
+fn the_session_tells_how_fast_the_viewer_answers_and_what_is_lost() {
+    let manual = Arc::new(Manual::default());
+    let (session, mut viewer, sink) = connect_manual(&manual);
+    let end = Instant::now() + PATIENCE;
+    loop {
+        let data = picture(20_000);
+        sink.frame(frame(VideoCodec::H264, data, Instant::now()));
+        viewer.run_for(50 * MS);
+        let n = session.delay().network;
+        if let (Some(reply), Some(fastest), Some(_)) = (n.reply, n.fastest, n.loss) {
+            assert!(fastest <= reply && n.replies.count > 0, "{n:?}");
+            break;
+        }
+        assert!(Instant::now() < end, "{n:?}");
+    }
+}
+
 /// Otherwise the encoder would go on while old packets queue up.
 #[test]
 fn a_frame_stays_in_the_backlog_until_its_last_packet_has_left() {

@@ -41,6 +41,12 @@ impl Burst {
         }
     }
 
+    /// The fastest of the last answers. It decides, because a laptop on Wi-Fi often sleeps and then
+    /// answers late.
+    pub(super) fn fastest(&self) -> Option<Duration> {
+        self.answers.iter().min().copied()
+    }
+
     /// `waiting`: the bytes of the new frame and of those before it that have not left yet.
     pub(super) fn allowed(
         &self,
@@ -49,8 +55,7 @@ impl Burst {
         waiting: usize,
         now: Instant,
     ) -> bool {
-        // The fastest of them, because a laptop on Wi-Fi often sleeps and then answers late.
-        let near = self.answers.iter().min().is_some_and(|&a| a < NEAR);
+        let near = self.fastest().is_some_and(|a| a < NEAR);
         let resting = self
             .trouble
             .is_some_and(|t| now.saturating_duration_since(t) < REST);
@@ -114,6 +119,17 @@ mod tests {
         // But only slow answers do: the viewer has left the house.
         b.measured(Some(ms(80)), Some(0.0), now);
         assert!(!b.allowed(PLENTY, CAP, FRAME, now));
+    }
+
+    #[test]
+    fn the_report_gets_the_answer_that_decides() {
+        let now = Instant::now();
+        let mut b = Burst::default();
+        assert_eq!(b.fastest(), None);
+        for n in [30, 20, 40] {
+            b.measured(Some(ms(n)), Some(0.0), now);
+        }
+        assert_eq!(b.fastest(), Some(ms(20)));
     }
 
     #[test]

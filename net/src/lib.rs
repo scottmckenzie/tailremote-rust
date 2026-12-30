@@ -14,7 +14,9 @@ pub use auth::Auth;
 pub use fake::FakePlatform;
 pub use http::{HttpError, Request, Response, read_request, serve};
 pub use routes::{Formats, Router, SessionReport, router};
-pub use rtc::{DelayReport, Percentiles, SessionConfig, SessionHandle, can_make_certificate};
+pub use rtc::{
+    DelayReport, NetworkReport, Percentiles, SessionConfig, SessionHandle, can_make_certificate,
+};
 
 #[cfg(test)]
 #[path = "../tests/common/patience.rs"]

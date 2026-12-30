@@ -6,7 +6,7 @@ mod rtp;
 mod session;
 
 pub use bitrate::encoder_bitrate;
-pub use latency::{DelayReport, Histogram, Percentiles};
+pub use latency::{DelayReport, Histogram, NetworkReport, Percentiles};
 pub use rtp::last_packet_timestamp;
 pub use session::fatal_recv_error;
 

@@ -678,8 +678,9 @@ impl Session {
                 // Not `s.rtt`, which includes the time the viewer collects packets for a report.
                 let pair = s.selected_candidate_pair;
                 let answer = pair.and_then(|p| p.current_round_trip_time);
-                self.burst
-                    .measured(answer, s.egress_loss_fraction, Instant::now());
+                let loss = s.egress_loss_fraction;
+                self.burst.measured(answer, loss, Instant::now());
+                lock(&self.shared.delays).network(answer, self.burst.fastest(), loss);
             }
             Event::KeyframeRequest(_) => self.shared.with_video(|v| v.request_keyframe()),
             Event::ChannelOpen(id, label) if label == "input" => self.text_channel = Some(id),

@@ -176,6 +176,9 @@ fn a_real_session_writes_interim_and_final_lines(console: Console, number: u32) 
         "{line}"
     );
     assert!(line.contains("| last interval: "), "{line}");
+    // The viewer is on this machine and has answered by now.
+    assert!(line.contains(" fps, reply "), "{line}");
+    assert!(line.contains(" ms (fastest "), "{line}");
     let frames = frames_after(line, " s so far, ");
     assert!(frames > 0, "{line}");
 
